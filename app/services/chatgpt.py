@@ -11,7 +11,14 @@ import secrets
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, Any, List
 from curl_cffi.requests import AsyncSession
-from app.services.settings import settings_service
+from app.services.team_proxy import resolve_proxy_url
+from app.services.team_fingerprints import (
+    DEFAULT_FINGERPRINT_PROFILE,
+    build_fingerprint_options,
+    get_fingerprint_config,
+    identity_digest,
+    resolve_fingerprint_profile,
+)
 from sqlalchemy.ext.asyncio import AsyncSession as DBAsyncSession
 from app.utils.jwt_parser import JWTParser
 from app.utils.proxy import build_curl_cffi_proxies
@@ -33,22 +40,30 @@ class ChatGPTService:
         self.jwt_parser = JWTParser()
         # 会话池：按标识符（如 Email 或 TeamID）隔离，防止身份泄漏并提高 CF 稳定性
         self._sessions: Dict[str, AsyncSession] = {}
+        self._session_profiles: Dict[str, str] = {}
+        self._session_proxy_signatures: Dict[str, Optional[str]] = {}
+        self._session_lock = asyncio.Lock()
         self.proxy: Optional[str] = None
 
-    async def _get_proxy_config(self, db_session: DBAsyncSession) -> Optional[str]:
+    async def _get_proxy_config(
+        self, db_session: DBAsyncSession, team_id: Optional[int] = None
+    ) -> Optional[str]:
         """
         获取代理配置
         """
-        proxy_config = await settings_service.get_proxy_config(db_session)
-        if proxy_config["enabled"] and proxy_config["proxy"]:
-            return proxy_config["proxy"]
-        return None
+        return await resolve_proxy_url(db_session, team_id)
 
-    async def _create_session(self, db_session: DBAsyncSession) -> AsyncSession:
+    async def _create_session(
+        self, db_session: DBAsyncSession, profile: str = DEFAULT_FINGERPRINT_PROFILE,
+        team_id: Optional[int] = None,
+    ) -> AsyncSession:
         """
         创建 HTTP 会话
         """
-        proxy = await self._get_proxy_config(db_session)
+        proxy = await self._get_proxy_config(db_session, team_id)
+        return self._build_session(profile, proxy)
+
+    def _build_session(self, profile: str, proxy: Optional[str]) -> AsyncSession:
 
         proxies = build_curl_cffi_proxies(proxy)
         if proxies:
@@ -66,27 +81,53 @@ class ChatGPTService:
                     proxy_port,
                 )
             except Exception:
-                logger.info("创建 ChatGPT 会话代理: %s", normalized_proxy)
+                logger.info("创建 ChatGPT 会话代理: configured")
         else:
             logger.info("创建 ChatGPT 会话代理: disabled")
 
-        # 使用 chrome110 指纹，这是 curl_cffi 中绕过 CF 最稳定的版本之一
         session = AsyncSession(
-            impersonate="chrome110",
+            **build_fingerprint_options(profile),
             proxies=proxies,
+            trust_env=False,
             timeout=30,
             verify=False # 某些代理环境下需要，或根据需求开启
         )
         return session
 
-    async def _get_session(self, db_session: DBAsyncSession, identifier: str) -> AsyncSession:
+    @staticmethod
+    def _session_key(identifier: str, team_id: Optional[int] = None) -> str:
+        return f"team:{team_id}:identity:{identity_digest(identifier)}" if team_id is not None else identifier
+
+    @staticmethod
+    def _request_error(error: Exception, team_id: Optional[int]) -> str:
+        # A proxy client's exception may embed its credential-bearing URL.
+        if team_id is not None:
+            return f"Team 远端请求失败（{type(error).__name__}，代码 {getattr(error, 'code', 0)}）"
+        return str(error)
+
+    async def _get_session(
+        self, db_session: DBAsyncSession, identifier: str, team_id: Optional[int] = None
+    ) -> AsyncSession:
         """
         根据标识符获取或创建持久会话
         """
-        if identifier not in self._sessions:
-            logger.info(f"为标识符 {identifier} 创建新会话")
-            self._sessions[identifier] = await self._create_session(db_session)
-        return self._sessions[identifier]
+        async with self._session_lock:
+            config = await get_fingerprint_config(db_session)
+            profile = resolve_fingerprint_profile(config, identifier)
+            proxy = await self._get_proxy_config(db_session, team_id)
+            proxy_signature = hashlib.sha256(proxy.encode()).hexdigest() if proxy else None
+            key = self._session_key(identifier, team_id)
+            if key in self._sessions and (
+                self._session_profiles.get(key) != profile
+                or self._session_proxy_signatures.get(key) != proxy_signature
+            ):
+                await self.clear_session(identifier, team_id=team_id)
+            if key not in self._sessions:
+                logger.info("为账号标识 %s 创建 HTTP 会话", identity_digest(identifier)[:12])
+                self._sessions[key] = self._build_session(profile, proxy)
+                self._session_profiles[key] = profile
+                self._session_proxy_signatures[key] = proxy_signature
+            return self._sessions[key]
 
     async def _make_request(
         self,
@@ -95,7 +136,8 @@ class ChatGPTService:
         headers: Dict[str, str],
         json_data: Optional[Dict[str, Any]] = None,
         db_session: Optional[DBAsyncSession] = None,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """
         发送 HTTP 请求 (使用持久化隔离会话，提高 CF 通过率并防止污染)
@@ -113,7 +155,7 @@ class ChatGPTService:
                 if email:
                     identifier = email
 
-        session = await self._get_session(db_session, identifier)
+        session = await self._get_session(db_session, identifier, team_id=team_id)
         
         # 补全基础浏览器请求头
         base_headers = {
@@ -135,7 +177,7 @@ class ChatGPTService:
                     delay = self.RETRY_DELAYS[attempt-1] + random.uniform(0.5, 1.5)
                     await asyncio.sleep(delay)
 
-                logger.info(f"[{identifier}] 发送请求: {method} {url} (尝试 {attempt + 1})")
+                logger.info(f"[{identity_digest(identifier)[:12]}] 发送请求: {method} {url} (尝试 {attempt + 1})")
 
                 if method == "GET":
                     response = await session.get(url, headers=headers)
@@ -171,8 +213,8 @@ class ChatGPTService:
                         pass
                     
                     if error_code == "token_invalidated" or "token_invalidated" in str(error_msg).lower():
-                        logger.warning(f"检测到 Token 失效，清理会话缓存: {identifier}")
-                        await self.clear_session(identifier)
+                        logger.warning("检测到 Token 失效，清理会话缓存: %s", identity_digest(identifier)[:12])
+                        await self.clear_session(identifier, team_id=team_id)
                     
                     logger.warning(f"客户端错误 {status_code}: {error_msg}")
                     return {"success": False, "status_code": status_code, "error": error_msg, "error_code": error_code}
@@ -183,10 +225,11 @@ class ChatGPTService:
                     return {"success": False, "status_code": status_code, "error": f"服务器错误 {status_code}"}
 
             except Exception as e:
-                logger.error(f"请求异常: {e}")
+                error = self._request_error(e, team_id)
+                logger.error("请求异常: %s", error)
                 if attempt < self.MAX_RETRIES - 1:
                     continue
-                return {"success": False, "status_code": 0, "error": str(e)}
+                return {"success": False, "status_code": 0, "error": error}
 
         return {"success": False, "status_code": 0, "error": "未知错误"}
 
@@ -196,7 +239,8 @@ class ChatGPTService:
         account_id: str,
         email: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """发送 Team 邀请"""
         url = f"{self.BASE_URL}/accounts/{account_id}/invites"
@@ -206,14 +250,15 @@ class ChatGPTService:
             "chatgpt-account-id": account_id
         }
         json_data = {"email_addresses": [email], "role": "standard-user", "resend_emails": True}
-        return await self._make_request("POST", url, headers, json_data, db_session, identifier)
+        return await self._make_request("POST", url, headers, json_data, db_session, identifier, team_id=team_id)
 
     async def get_members(
         self,
         access_token: str,
         account_id: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """获取 Team 成员列表"""
         all_members = []
@@ -222,7 +267,7 @@ class ChatGPTService:
         while True:
             url = f"{self.BASE_URL}/accounts/{account_id}/users?limit={limit}&offset={offset}"
             headers = {"Authorization": f"Bearer {access_token}"}
-            result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier)
+            result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
             if not result["success"]:
                 return {
                     "success": False,
@@ -246,7 +291,8 @@ class ChatGPTService:
         access_token: str,
         account_id: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """获取 Team 邀请列表"""
         url = f"{self.BASE_URL}/accounts/{account_id}/invites"
@@ -254,7 +300,7 @@ class ChatGPTService:
             "Authorization": f"Bearer {access_token}",
             "chatgpt-account-id": account_id
         }
-        result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier)
+        result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
         if not result["success"]:
             return {
                 "success": False,
@@ -274,7 +320,8 @@ class ChatGPTService:
         account_id: str,
         email: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """撤回邀请"""
         url = f"{self.BASE_URL}/accounts/{account_id}/invites"
@@ -284,7 +331,7 @@ class ChatGPTService:
             "chatgpt-account-id": account_id
         }
         json_data = {"email_address": email}
-        return await self._make_request("DELETE", url, headers, json_data, db_session, identifier)
+        return await self._make_request("DELETE", url, headers, json_data, db_session, identifier, team_id=team_id)
 
     async def delete_member(
         self,
@@ -292,7 +339,8 @@ class ChatGPTService:
         account_id: str,
         user_id: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """删除成员"""
         url = f"{self.BASE_URL}/accounts/{account_id}/users/{user_id}"
@@ -300,7 +348,7 @@ class ChatGPTService:
             "Authorization": f"Bearer {access_token}",
             "chatgpt-account-id": account_id
         }
-        result = await self._make_request("DELETE", url, headers, db_session=db_session, identifier=identifier)
+        result = await self._make_request("DELETE", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
         return result
 
     async def toggle_beta_feature(
@@ -310,7 +358,8 @@ class ChatGPTService:
         feature: str,
         value: bool,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """开启或关闭 Beta 功能"""
         url = f"{self.BASE_URL}/accounts/{account_id}/beta_features"
@@ -322,18 +371,19 @@ class ChatGPTService:
             "sec-ch-ua-platform": '"Windows"'
         }
         json_data = {"feature": feature, "value": value}
-        return await self._make_request("POST", url, headers, json_data, db_session, identifier)
+        return await self._make_request("POST", url, headers, json_data, db_session, identifier, team_id=team_id)
 
     async def get_account_info(
         self,
         access_token: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """获取账户和订阅信息"""
         url = f"{self.BASE_URL}/accounts/check/v4-2023-04-27"
         headers = {"Authorization": f"Bearer {access_token}"}
-        result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier)
+        result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
         if not result["success"]:
             return {
                 "success": False,
@@ -366,7 +416,8 @@ class ChatGPTService:
         access_token: str,
         account_id: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """获取账户设置信息 (包含 beta_settings)"""
         url = f"{self.BASE_URL}/accounts/{account_id}/settings"
@@ -374,14 +425,15 @@ class ChatGPTService:
             "Authorization": f"Bearer {access_token}",
             "chatgpt-account-id": account_id
         }
-        return await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier)
+        return await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
 
     async def refresh_access_token_with_session_token(
         self,
         session_token: str,
         db_session: DBAsyncSession,
         account_id: Optional[str] = None,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """使用 session_token 刷新 AT (使用标识符隔离会话)"""
         url = "https://chatgpt.com/api/auth/session"
@@ -393,11 +445,11 @@ class ChatGPTService:
             "Cookie": f"__Secure-next-auth.session-token={session_token}"
         }
         
-        # 对于刷新请求，如果未提供 identifier，我们使用 session_token 的前 8 位作为临时隔离
+        # 未识别邮箱时使用完整摘要隔离，避免把凭据片段放入会话键。
         if identifier == "default":
-            identifier = f"st_{session_token[:8]}"
+            identifier = f"st_{hashlib.sha256(session_token.encode()).hexdigest()}"
 
-        session = await self._get_session(db_session, identifier)
+        session = await self._get_session(db_session, identifier, team_id=team_id)
         try:
             # 手动合并基础头
             headers["Referer"] = "https://chatgpt.com/"
@@ -435,18 +487,19 @@ class ChatGPTService:
                     error_msg = error_text
                 return {"success": False, "status_code": response.status_code, "error": error_msg}
         except Exception as e:
-            return {"success": False, "error": str(e)}
+            return {"success": False, "error": self._request_error(e, team_id)}
 
     async def refresh_access_token_with_refresh_token(
         self,
         refresh_token: str,
         client_id: str,
         db_session: DBAsyncSession,
-        identifier: str = "default"
+        identifier: str = "default",
+        team_id: Optional[int] = None
     ) -> Dict[str, Any]:
         """使用 refresh_token 刷新 AT（兼容多端点/多请求格式）。"""
         if identifier == "default":
-            identifier = f"rt_{refresh_token[:8]}"
+            identifier = f"rt_{hashlib.sha256(refresh_token.encode()).hexdigest()}"
 
         # 方案 1：当前主流程（JSON + auth.openai.com）
         primary_url = "https://auth.openai.com/oauth/token"
@@ -459,7 +512,8 @@ class ChatGPTService:
         primary_headers = {"Content-Type": "application/json"}
 
         result = await self._make_request(
-            "POST", primary_url, primary_headers, primary_payload, db_session, identifier
+            "POST", primary_url, primary_headers, primary_payload, db_session, identifier,
+            team_id=team_id,
         )
         if result["success"]:
             data = result.get("data", {})
@@ -485,7 +539,7 @@ class ChatGPTService:
             "Accept": "application/json"
         }
 
-        session = await self._get_session(db_session, identifier)
+        session = await self._get_session(db_session, identifier, team_id=team_id)
         try:
             response = await session.post(fallback_url, headers=fallback_headers, data=fallback_form)
             if 200 <= response.status_code < 300:
@@ -519,7 +573,7 @@ class ChatGPTService:
         except Exception as e:
             return {
                 "success": False,
-                "error": f"refresh_token 刷新异常: {e}; primary={result.get('error')}",
+                "error": f"refresh_token 刷新异常: {self._request_error(e, team_id)}; primary={result.get('error')}",
                 "error_code": result.get("error_code")
             }
 
@@ -597,15 +651,18 @@ class ChatGPTService:
             "data": data,
         }
 
-    async def clear_session(self, identifier: Optional[str] = None):
+    async def clear_session(self, identifier: Optional[str] = None, team_id: Optional[int] = None):
         """清理指定身份的会话，若不提供则清理所有"""
         if identifier:
-            if identifier in self._sessions:
+            key = self._session_key(identifier, team_id)
+            if key in self._sessions:
                 try:
-                    await self._sessions[identifier].close()
+                    await self._sessions[key].close()
                 except:
                     pass
-                del self._sessions[identifier]
+                del self._sessions[key]
+                self._session_profiles.pop(key, None)
+                self._session_proxy_signatures.pop(key, None)
         else:
             await self.close()
 
@@ -617,6 +674,8 @@ class ChatGPTService:
             except:
                 pass
         self._sessions.clear()
+        self._session_profiles.clear()
+        self._session_proxy_signatures.clear()
 
 
 # 创建全局实例

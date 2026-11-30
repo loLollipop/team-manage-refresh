@@ -6,11 +6,9 @@ import asyncio
 import json
 import logging
 import re
-import zipfile
-from io import BytesIO
 from typing import Any, Optional, List, Dict, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from sqlalchemy import select, func, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
@@ -21,13 +19,18 @@ from app.services.team import TeamService
 from app.services.redemption import RedemptionService
 from app.services.warranty import warranty_service
 from app.services.chatgpt import chatgpt_service
+from app.services.team_proxy import describe_team_proxy, save_team_proxy
+from app.services.team_fingerprints import (
+    FINGERPRINT_PRESETS,
+    get_fingerprint_config,
+    save_fingerprint_config,
+)
 from app.services.settings import (
     settings_service,
     DEFAULT_WARRANTY_EXPIRATION_MODE,
     DEFAULT_UI_THEME,
     DEFAULT_UI_STYLE,
 )
-from app.services.cliproxyapi import cliproxyapi_service
 from app.models import RedemptionCode, RedemptionRecord, RenewalRequest, Team
 from app.utils.time_utils import get_now
 from app.utils.proxy import mask_proxy_url, normalize_proxy_url
@@ -172,11 +175,6 @@ class TeamUpdateRequest(BaseModel):
     max_members: Optional[int] = Field(None, description="最大成员数")
     team_name: Optional[str] = Field(None, description="Team 名称")
     status: Optional[str] = Field(None, description="状态: active/full/expired/error/banned")
-
-
-class WarrantySeatToggleRequest(BaseModel):
-    """Team 质保车位开关请求"""
-    enabled: bool = Field(..., description="是否开启质保车位")
 
 
 class CodeUpdateRequest(BaseModel):
@@ -550,32 +548,49 @@ async def update_team(
         )
 
 
-@router.post("/teams/{team_id}/warranty-seat")
-async def toggle_team_warranty_seat(
+class TeamProxyRequest(BaseModel):
+    proxy: Optional[str] = Field(None, description="同邮箱 Team 共用的代理地址；留空保持现有配置")
+    clear: bool = Field(False, description="同邮箱全部 Team 清除代理并恢复全局")
+
+
+@router.get("/teams/{team_id}/proxy")
+async def get_team_proxy_config(
     team_id: int,
-    payload: WarrantySeatToggleRequest,
     db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
+    current_user: dict = Depends(require_admin),
 ):
-    """切换 Team 质保车位开关。"""
+    if await db.get(Team, team_id) is None:
+        return JSONResponse(status_code=404, content={"success": False, "error": "Team 不存在"})
     try:
-        result = await team_service.set_warranty_seat_enabled(
-            team_id=team_id,
-            enabled=payload.enabled,
-            db_session=db,
-        )
-        if not result["success"]:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content=result,
-            )
-        return JSONResponse(content=result)
+        return {"success": True, **await describe_team_proxy(db, team_id)}
     except Exception:
-        logger.exception("更新 Team 质保车位开关失败")
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": "操作失败，请稍后重试"}
-        )
+        logger.exception("读取 Team %s 代理配置失败", team_id)
+        return JSONResponse(status_code=500, content={"success": False, "error": "读取 Team 代理配置失败"})
+
+
+@router.post("/teams/{team_id}/proxy")
+async def update_team_proxy_config(
+    team_id: int,
+    config: TeamProxyRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_admin),
+):
+    team = await db.get(Team, team_id)
+    if team is None:
+        return JSONResponse(status_code=404, content={"success": False, "error": "Team 不存在"})
+    try:
+        changed = await save_team_proxy(db, team, config.proxy, config.clear)
+        return {
+            "success": True, "changed": changed,
+            "message": "同邮箱全部 Team 已恢复全局代理" if config.clear else ("同邮箱全部 Team 代理已同步，下次请求生效" if changed else "代理配置未变化"),
+            **await describe_team_proxy(db, team_id),
+        }
+    except ValueError as error:
+        return JSONResponse(status_code=400, content={"success": False, "error": str(error)})
+    except Exception:
+        await db.rollback()
+        logger.exception("保存 Team %s 代理配置失败", team_id)
+        return JSONResponse(status_code=500, content={"success": False, "error": "保存 Team 代理配置失败"})
 
 
 @router.post("/teams/import")
@@ -1051,243 +1066,7 @@ async def enable_team_device_auth(
         )
 
 
-@router.get("/teams/{team_id}/export-json")
-async def export_team_json(
-    team_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
-):
-    """导出单个 Team 的 JSON 认证文件。"""
-    try:
-        logger.info("管理员导出 Team %s 的 JSON 认证文件", team_id)
-        result = await cliproxyapi_service.get_team_auth_file_data(team_id, db)
-        if not result.get("success"):
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content=result
-            )
-
-        payload_bytes = json.dumps(
-            result.get("payload") or {},
-            ensure_ascii=False,
-            indent=2,
-        ).encode("utf-8")
-        filename = str(result.get("filename") or f"team-{team_id}.json")
-        quoted_filename = json.dumps(filename, ensure_ascii=False)
-        headers = {
-            "Content-Disposition": f"attachment; filename*=UTF-8''{filename}; filename={quoted_filename}"
-        }
-        return Response(content=payload_bytes, media_type="application/json; charset=utf-8", headers=headers)
-    except Exception as e:
-        logger.error("导出 Team %s 的 JSON 认证文件失败: %s", team_id, e)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
-
-
-@router.post("/teams/batch-export-json")
-async def batch_export_team_json(
-    action_data: BulkActionRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
-):
-    """批量导出 Team 的 JSON 认证文件并打包为 zip。"""
-    try:
-        team_ids = [team_id for team_id in action_data.ids if isinstance(team_id, int)]
-        if not team_ids:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"success": False, "error": "请选择要导出的 Team"}
-            )
-
-        logger.info("管理员批量导出 %s 个 Team 的 JSON 认证文件", len(team_ids))
-
-        zip_buffer = BytesIO()
-        exported_count = 0
-        failed_count = 0
-        warning_count = 0
-        results = []
-
-        with zipfile.ZipFile(zip_buffer, mode="w", compression=zipfile.ZIP_DEFLATED) as zip_file:
-            for team_id in team_ids:
-                result = await cliproxyapi_service.get_team_auth_file_data(team_id, db)
-                if not result.get("success"):
-                    failed_count += 1
-                    results.append({
-                        "team_id": team_id,
-                        "email": result.get("email"),
-                        "filename": None,
-                        "warning": None,
-                        "warnings": [],
-                        "error": result.get("error"),
-                    })
-                    continue
-
-                filename = str(result.get("filename") or f"team-{team_id}.json")
-                payload_text = json.dumps(result.get("payload") or {}, ensure_ascii=False, indent=2)
-                zip_file.writestr(filename, payload_text)
-
-                exported_count += 1
-                if result.get("warning"):
-                    warning_count += 1
-                results.append({
-                    "team_id": team_id,
-                    "email": result.get("email"),
-                    "filename": filename,
-                    "warning": result.get("warning"),
-                    "warnings": result.get("warnings") or [],
-                    "error": None,
-                })
-
-            if failed_count > 0:
-                summary_payload = {
-                    "success": failed_count == 0,
-                    "message": f"批量导出完成：成功 {exported_count}，失败 {failed_count}",
-                    "exported_count": exported_count,
-                    "failed_count": failed_count,
-                    "warning_count": warning_count,
-                    "results": results,
-                }
-                zip_file.writestr("export-summary.json", json.dumps(summary_payload, ensure_ascii=False, indent=2))
-
-        if exported_count == 0:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={
-                    "success": False,
-                    "error": "选中的 Team 都无法导出 JSON",
-                    "failed_count": failed_count,
-                    "results": results,
-                }
-            )
-
-        zip_buffer.seek(0)
-        archive_name = f"teams-json-export-{get_now().strftime('%Y%m%d%H%M%S')}.zip"
-        quoted_archive_name = json.dumps(archive_name, ensure_ascii=False)
-        headers = {
-            "Content-Disposition": f"attachment; filename*=UTF-8''{archive_name}; filename={quoted_archive_name}",
-            "X-Exported-Count": str(exported_count),
-            "X-Failed-Count": str(failed_count),
-            "X-Warning-Count": str(warning_count),
-        }
-        return Response(content=zip_buffer.getvalue(), media_type="application/zip", headers=headers)
-    except Exception as e:
-        logger.error("批量导出 Team JSON 失败: %s", e)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
-
-
-@router.post("/teams/{team_id}/push-cliproxyapi")
-async def push_team_to_cliproxyapi(
-    team_id: int,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
-):
-    """将单个 Team 的 Codex 认证文件推送到 CliproxyAPI。"""
-    try:
-        logger.info("管理员推送 Team %s 到 CliproxyAPI", team_id)
-        result = await cliproxyapi_service.push_team_auth_file(team_id, db)
-        if not result.get("success"):
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content=result
-            )
-        return JSONResponse(content=result)
-    except Exception as e:
-        logger.error("推送 Team %s 到 CliproxyAPI 失败: %s", team_id, e)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
-
-
 # ==================== 批量操作路由 ====================
-
-@router.post("/teams/batch-push-cliproxyapi")
-async def batch_push_teams_to_cliproxyapi(
-    action_data: BulkActionRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
-):
-    """批量推送 Team 的 Codex 认证文件到 CliproxyAPI。"""
-    try:
-        logger.info("管理员批量推送 %s 个 Team 到 CliproxyAPI", len(action_data.ids))
-
-        uploaded_count = 0
-        updated_count = 0
-        skipped_count = 0
-        warning_count = 0
-        failed_count = 0
-        results = []
-
-        for team_id in action_data.ids:
-            result = await cliproxyapi_service.push_team_auth_file(team_id, db)
-            action = result.get("action")
-            warning = result.get("warning")
-
-            if result.get("success"):
-                if action == "uploaded":
-                    uploaded_count += 1
-                elif action == "updated":
-                    updated_count += 1
-                elif action == "skipped":
-                    skipped_count += 1
-                if warning:
-                    warning_count += 1
-
-                results.append(
-                    {
-                        "team_id": team_id,
-                        "email": result.get("email"),
-                        "filename": result.get("filename"),
-                        "action": action,
-                        "warning": warning,
-                        "warnings": result.get("warnings") or [],
-                        "error": None,
-                    }
-                )
-                continue
-
-            failed_count += 1
-            results.append(
-                {
-                    "team_id": team_id,
-                    "email": result.get("email"),
-                    "filename": result.get("filename"),
-                    "action": None,
-                    "warning": None,
-                    "warnings": [],
-                    "error": result.get("error"),
-                }
-            )
-
-        message = (
-            "批量推送完成: "
-            f"新增 {uploaded_count}, 更新 {updated_count}, 跳过 {skipped_count}, 失败 {failed_count}"
-        )
-        if warning_count:
-            message += f"，其中 {warning_count} 个 Team 缺少 id_token 或 refresh_token"
-
-        return JSONResponse(content={
-            "success": True,
-            "message": message,
-            "uploaded_count": uploaded_count,
-            "updated_count": updated_count,
-            "skipped_count": skipped_count,
-            "warning_count": warning_count,
-            "failed_count": failed_count,
-            "results": results,
-        })
-    except Exception as e:
-        logger.error("批量推送 Team 到 CliproxyAPI 失败: %s", e)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": str(e)}
-        )
-
 
 @router.post("/teams/batch-refresh")
 async def batch_refresh_teams(
@@ -2240,12 +2019,16 @@ async def settings_page(
         # 获取当前配置
         proxy_config = await settings_service.get_proxy_config(db)
         log_level = await settings_service.get_log_level(db)
+        fingerprint = await get_fingerprint_config(db)
 
         context = await build_admin_base_context(request, db, current_user, "settings")
         context.update({
             "proxy_enabled": proxy_config["enabled"],
             "proxy": proxy_config["proxy"],
             "log_level": log_level,
+            "fingerprint_mode": fingerprint["mode"],
+            "fingerprint_profile": fingerprint["profile"],
+            "fingerprint_presets": FINGERPRINT_PRESETS,
             "webhook_url": await settings_service.get_setting(db, "webhook_url", ""),
             "low_stock_threshold": await settings_service.get_setting(db, "low_stock_threshold", "10"),
             "api_key": await settings_service.get_setting(db, "api_key", ""),
@@ -2266,8 +2049,6 @@ async def settings_page(
             "auto_kick_admin_invited_enabled_since": await settings_service.get_setting(db, "auto_kick_admin_invited_enabled_since", ""),
             "auto_kick_admin_invited_period_days": await settings_service.get_setting(db, "auto_kick_admin_invited_period_days", "30"),
             "default_team_max_members": await settings_service.get_setting(db, "default_team_max_members", "6"),
-            "cliproxyapi_base_url": await settings_service.get_setting(db, "cliproxyapi_base_url", ""),
-            "cliproxyapi_api_key": await settings_service.get_setting(db, "cliproxyapi_api_key", ""),
             "warranty_expiration_mode": await settings_service.get_warranty_expiration_mode(db),
             "ui_theme": settings_service.normalize_ui_theme(await settings_service.get_setting(db, "ui_theme", DEFAULT_UI_THEME)),
             "ui_style": settings_service.normalize_ui_style(await settings_service.get_setting(db, "ui_style", DEFAULT_UI_STYLE)),
@@ -2292,6 +2073,12 @@ class ProxyConfigRequest(BaseModel):
     proxy: str = Field("", description="代理地址")
 
 
+class FingerprintConfigRequest(BaseModel):
+    """固定预设或按账号首次随机后固定复用。"""
+    mode: Literal["fixed", "random"]
+    profile: str = "chrome110"
+
+
 class LogLevelRequest(BaseModel):
     """日志级别请求"""
     level: str = Field(..., description="日志级别")
@@ -2314,12 +2101,6 @@ class TokenRefreshSettingsRequest(BaseModel):
 class TeamImportSettingsRequest(BaseModel):
     """Team 导入设置请求"""
     default_team_max_members: int = Field(6, ge=1, le=100, description="新导入 Team 的默认总席位")
-
-
-class CliproxyapiSettingsRequest(BaseModel):
-    """CliproxyAPI 推送配置请求"""
-    base_url: str = Field("", description="CliproxyAPI 站点地址")
-    api_key: str = Field("", description="CliproxyAPI 管理密钥")
 
 
 class TeamAutoRefreshSettingsRequest(BaseModel):
@@ -2747,6 +2528,23 @@ async def ignore_renewal_request(
         )
 
 
+@router.post("/settings/fingerprint")
+async def update_fingerprint_config(
+    config: FingerprintConfigRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: dict = Depends(require_admin),
+):
+    if config.profile not in FINGERPRINT_PRESETS:
+        return JSONResponse(status_code=400, content={"success": False, "error": "请选择受支持的浏览器预设"})
+    try:
+        changed = await save_fingerprint_config(db, config.mode, config.profile)
+    except (ValueError, RuntimeError):
+        logger.exception("保存指纹配置失败")
+        return JSONResponse(status_code=500, content={"success": False, "error": "保存指纹配置失败"})
+    # Each account replaces its session on the next call only if its TLS profile changes.
+    return {"success": True, "changed": changed, "message": "指纹配置已保存，下次请求生效" if changed else "指纹配置未变化"}
+
+
 @router.post("/settings/proxy")
 async def update_proxy_config(
     proxy_data: ProxyConfigRequest,
@@ -2804,10 +2602,7 @@ async def update_proxy_config(
         )
 
         if success:
-            # 清理 ChatGPT 服务的会话,确保下次请求使用新代理
-            from app.services.chatgpt import chatgpt_service
-            await chatgpt_service.clear_session()
-            
+            # Sessions compare their effective proxy on the next call; independent Teams stay intact.
             return JSONResponse(content={"success": True, "message": "代理配置已保存"})
         else:
             return JSONResponse(
@@ -3222,63 +3017,4 @@ async def update_team_import_settings(
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"success": False, "error": "更新失败，请稍后重试"}
-        )
-
-
-@router.post("/settings/cliproxyapi")
-async def update_cliproxyapi_settings(
-    cliproxyapi_data: CliproxyapiSettingsRequest,
-    db: AsyncSession = Depends(get_db),
-    current_user: dict = Depends(require_admin)
-):
-    """更新 CliproxyAPI 推送配置。"""
-    try:
-        base_url = cliproxyapi_service.normalize_base_url(cliproxyapi_data.base_url)
-        api_key = cliproxyapi_data.api_key.strip()
-
-        if not base_url:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"success": False, "error": "CliproxyAPI 地址不能为空"}
-            )
-
-        if not api_key:
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"success": False, "error": "CliproxyAPI 管理密钥不能为空"}
-            )
-
-        if not cliproxyapi_service.is_valid_base_url(base_url):
-            return JSONResponse(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                content={"success": False, "error": "CliproxyAPI 地址格式错误，仅支持 http/https"}
-            )
-
-        success = await settings_service.update_settings(
-            db,
-            {
-                "cliproxyapi_base_url": base_url,
-                "cliproxyapi_api_key": api_key,
-            }
-        )
-
-        if success:
-            return JSONResponse(
-                content={
-                    "success": True,
-                    "message": "CliproxyAPI 配置已保存",
-                    "base_url": base_url,
-                }
-            )
-
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": "保存失败"}
-        )
-
-    except Exception as e:
-        logger.error("更新 CliproxyAPI 配置失败: %s", e)
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content={"success": False, "error": f"更新失败: {str(e)}"}
         )

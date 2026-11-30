@@ -269,7 +269,7 @@ async function handleLogin(event) {
         if (response.ok && data.success) {
             window.location.href = '/admin';
         } else {
-            if (errorText) errorText.textContent = data.error || '登录失败';
+            if (errorText) errorText.textContent = (typeof data.detail === 'string' ? data.detail : data.error) || '登录失败';
             errorMessage.style.display = 'flex';
             submitButton.disabled = false;
             submitButton.classList.remove('is-loading');

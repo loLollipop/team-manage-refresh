@@ -1,4 +1,3 @@
-import json
 import unittest
 from unittest.mock import AsyncMock, patch
 
@@ -7,7 +6,6 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app.database import Base
 from app.services.chatgpt import ChatGPTService
-from app.services.cliproxyapi import CliproxyapiService
 from app.services.notification import NotificationService
 from app.services.settings import settings_service
 from app.routes.admin import ProxyConfigRequest, update_proxy_config
@@ -26,33 +24,12 @@ class FakeCurlSession:
         return None
 
 
-class FakeHTTPXResponse:
-    def __init__(self, status_code=200, json_data=None, text=""):
-        self.status_code = status_code
-        self._json_data = json_data
-        self.text = text or (json.dumps(json_data) if json_data is not None else "")
-        self.content = self.text.encode("utf-8") if self.text else b""
-        self.request = httpx.Request("GET", "https://example.com")
-
-    def raise_for_status(self):
-        if self.status_code >= 400:
-            raise httpx.HTTPStatusError(
-                f"unexpected status: {self.status_code}",
-                request=self.request,
-                response=self,
-            )
-
-    def json(self):
-        return self._json_data
-
-
 class FakeHTTPXAsyncClient:
     instances = []
 
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
-        self.requests = []
         self.posts = []
         type(self).instances.append(self)
 
@@ -62,13 +39,9 @@ class FakeHTTPXAsyncClient:
     async def __aexit__(self, exc_type, exc, tb):
         return False
 
-    async def request(self, method, url, **kwargs):
-        self.requests.append((method, url, kwargs))
-        return FakeHTTPXResponse(json_data={"files": []})
-
     async def post(self, url, **kwargs):
         self.posts.append((url, kwargs))
-        return FakeHTTPXResponse(status_code=200)
+        return httpx.Response(200, request=httpx.Request("POST", url))
 
 
 class DummySessionContext:
@@ -99,10 +72,6 @@ class AsyncDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
         async with self.session_factory() as session:
             await settings_service.update_proxy_config(session, enabled, proxy)
 
-    async def set_settings(self, values):
-        async with self.session_factory() as session:
-            await settings_service.update_settings(session, values)
-
 
 class ProxyHelperTests(unittest.TestCase):
     def test_normalize_proxy_url_strips_whitespace(self):
@@ -131,6 +100,12 @@ class ProxyHelperTests(unittest.TestCase):
         self.assertEqual(
             mask_proxy_url("socks5://user:secret@127.0.0.1:1080"),
             "socks5://***:***@127.0.0.1:1080",
+        )
+
+    def test_mask_proxy_url_preserves_authenticated_ipv6_brackets(self):
+        self.assertEqual(
+            mask_proxy_url("http://fixture:fixture@[::1]:8080"),
+            "http://***:***@[::1]:8080",
         )
 
 
@@ -194,71 +169,6 @@ class ChatGPTProxySupportTests(AsyncDatabaseTestCase):
                 await service._create_session(session)
 
         self.assertIsNone(FakeCurlSession.instances[0].kwargs["proxies"])
-
-
-class CliproxyapiProxySupportTests(AsyncDatabaseTestCase):
-    async def test_push_team_auth_file_uses_socks5h_proxy(self):
-        await self.set_settings(
-            {
-                "cliproxyapi_base_url": "https://cliproxy.example.com",
-                "cliproxyapi_api_key": "secret-key",
-                "proxy_enabled": "true",
-                "proxy": "socks5h://127.0.0.1:1080",
-            }
-        )
-        FakeHTTPXAsyncClient.instances.clear()
-        service = CliproxyapiService()
-
-        payload = {
-            "success": True,
-            "team_id": 1,
-            "email": "owner@example.com",
-            "filename": "owner.json",
-            "payload": {"access_token": "token"},
-            "warning": None,
-            "warnings": [],
-        }
-
-        async with self.session_factory() as session:
-            with patch.object(service, "get_team_auth_file_data", AsyncMock(return_value=payload)):
-                with patch("app.services.cliproxyapi.httpx.AsyncClient", new=FakeHTTPXAsyncClient):
-                    result = await service.push_team_auth_file(1, session)
-
-        self.assertTrue(result["success"])
-        self.assertEqual(
-            FakeHTTPXAsyncClient.instances[0].kwargs["proxy"],
-            "socks5h://127.0.0.1:1080",
-        )
-
-    async def test_push_team_auth_file_omits_proxy_when_disabled(self):
-        await self.set_settings(
-            {
-                "cliproxyapi_base_url": "https://cliproxy.example.com",
-                "cliproxyapi_api_key": "secret-key",
-                "proxy_enabled": "false",
-                "proxy": "socks5://127.0.0.1:1080",
-            }
-        )
-        FakeHTTPXAsyncClient.instances.clear()
-        service = CliproxyapiService()
-
-        payload = {
-            "success": True,
-            "team_id": 1,
-            "email": "owner@example.com",
-            "filename": "owner.json",
-            "payload": {"access_token": "token"},
-            "warning": None,
-            "warnings": [],
-        }
-
-        async with self.session_factory() as session:
-            with patch.object(service, "get_team_auth_file_data", AsyncMock(return_value=payload)):
-                with patch("app.services.cliproxyapi.httpx.AsyncClient", new=FakeHTTPXAsyncClient):
-                    result = await service.push_team_auth_file(1, session)
-
-        self.assertTrue(result["success"])
-        self.assertIsNone(FakeHTTPXAsyncClient.instances[0].kwargs["proxy"])
 
 
 class NotificationProxySupportTests(unittest.IsolatedAsyncioTestCase):

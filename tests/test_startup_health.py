@@ -70,6 +70,52 @@ class MigrationCompatibilityTests(unittest.TestCase):
 
 
 class StartupAndHealthTests(unittest.IsolatedAsyncioTestCase):
+    async def test_lifespan_fails_before_starting_jobs_when_admin_initialization_returns_false(self):
+        with patch("app.main.init_db", new=AsyncMock()), patch(
+            "app.db_migrations.run_auto_migration"
+        ), patch("app.main.AsyncSessionLocal", return_value=_AsyncContext()), patch.object(
+            main.auth_service, "initialize_admin_password", new=AsyncMock(return_value=False)
+        ), patch(
+            "app.main.configure_proactive_refresh_job_from_settings", new=AsyncMock()
+        ) as refresh, patch(
+            "app.main.configure_periodic_team_sync_job_from_settings", new=AsyncMock()
+        ) as sync, patch(
+            "app.main.configure_warranty_auto_kick_job_from_settings", new=AsyncMock()
+        ) as auto_kick:
+            with self.assertRaisesRegex(RuntimeError, "数据库初始化失败") as raised:
+                async with main.lifespan(main.app):
+                    self.fail("启动流程越过了初始化失败")
+
+        self.assertIsInstance(raised.exception.__cause__, RuntimeError)
+        self.assertIn("管理员密码初始化失败", str(raised.exception.__cause__))
+        refresh.assert_not_awaited()
+        sync.assert_not_awaited()
+        auto_kick.assert_not_awaited()
+
+    async def test_default_key_warnings_use_effective_session_and_encryption_keys(self):
+        default_key = "your-secret-key-here-change-in-production"
+        for session_key, encryption_key, expected in [
+            ("separate-session", "separate-encryption", []),
+            ("", "separate-encryption", ["SESSION_SECRET_KEY"]),
+            ("separate-session", "", ["ENCRYPTION_KEY"]),
+        ]:
+            with self.subTest(session_key=session_key, encryption_key=encryption_key):
+                with patch.object(main.settings, "secret_key", default_key), patch.object(
+                    main.settings, "session_secret_key", session_key
+                ), patch.object(main.settings, "encryption_key", encryption_key), patch.object(
+                    main.settings, "admin_password", "configured-password"
+                ), patch.object(main.settings, "session_cookie_secure", True), patch(
+                    "app.main.init_db", new=AsyncMock(side_effect=RuntimeError("stop before database"))
+                ), patch("app.main.logger") as logger:
+                    with self.assertRaises(RuntimeError):
+                        async with main.lifespan(main.app):
+                            pass
+
+                warnings = [call.args[0] for call in logger.warning.call_args_list]
+                self.assertEqual(len(warnings), len(expected))
+                for message, variable in zip(warnings, expected):
+                    self.assertIn(variable, message)
+
     async def test_lifespan_fails_fast_when_database_initialization_fails(self):
         with patch(
             "app.main.init_db",

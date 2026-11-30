@@ -2,6 +2,8 @@
 数据库连接模块
 SQLite 异步连接配置和会话管理
 """
+from pathlib import Path
+
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine, AsyncSession, async_sessionmaker
 from sqlalchemy.orm import declarative_base
@@ -66,6 +68,11 @@ async def init_db():
     初始化数据库
     创建所有表
     """
+    if _is_sqlite:
+        db_file = engine.url.database
+        if db_file and db_file != ":memory:":
+            Path(db_file).parent.mkdir(parents=True, exist_ok=True)
+
     async with engine.begin() as conn:
         # WAL 是 SQLite 专用设置；PostgreSQL/MySQL 等后端执行该语句会导致启动失败。
         if _is_sqlite:

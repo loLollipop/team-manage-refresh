@@ -19,6 +19,7 @@ class Team(Base):
     id_token_encrypted = Column(Text, comment="加密存储的 ID Token")
     refresh_token_encrypted = Column(Text, comment="加密存储的 RT")
     session_token_encrypted = Column(Text, comment="加密存储的 Session Token")
+    proxy_url_encrypted = Column(Text, nullable=True, comment="Team 独立代理，空值继承全局代理")
     client_id = Column(String(100), comment="OAuth Client ID")
     encryption_key_id = Column(String(50), comment="加密密钥 ID")
     account_id = Column(String(100), comment="当前使用的 account-id")
@@ -31,6 +32,7 @@ class Team(Base):
     status = Column(String(20), default="active", comment="状态: active/full/expired/error/banned")
     account_role = Column(String(50), comment="账号角色: account-owner/standard-user 等")
     device_code_auth_enabled = Column(Boolean, default=False, comment="是否开启设备代码身份验证")
+    # 已退役：仅保留历史数据库列，旧值不再参与席位分配。
     warranty_seat_enabled = Column(Boolean, default=False, comment="是否作为质保兑换码分流目标 Team")
     error_count = Column(Integer, default=0, comment="连续报错次数")
     last_sync = Column(DateTime, comment="最后同步时间")

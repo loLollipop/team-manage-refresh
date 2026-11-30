@@ -6095,6 +6095,15 @@ body.admin-theme.auth-page .auth-hero-inner {
 body.admin-theme.auth-page .auth-card-wrap {
     justify-content: flex-start;
 }
+/* Match the overlay specificity so the hidden hero leaves a single card column. */
+@media (max-width: 900px) {
+    body.admin-theme.auth-page .auth-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+    body.admin-theme.auth-page .auth-card-wrap {
+        justify-content: center;
+    }
+}
 body.admin-theme.auth-page .auth-feature-list li:hover {
     transform: translate(-1px, -1px);
     box-shadow: 5px 5px 0 var(--ca-ink);

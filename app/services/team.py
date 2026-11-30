@@ -15,6 +15,11 @@ from sqlalchemy.orm import selectinload
 from app.models import Team, TeamAccount, RedemptionCode, TeamEmailMapping
 from app.services.chatgpt import ChatGPTService
 from app.services.encryption import encryption_service
+from app.services.team_proxy import (
+    get_email_proxy_ciphertext,
+    normalize_proxy_email,
+    preserve_email_proxy_for_siblings,
+)
 from app.utils.token_parser import TokenParser
 from app.utils.jwt_parser import JWTParser
 from app.utils.time_utils import get_now
@@ -37,11 +42,6 @@ class TeamService:
 
     PROACTIVE_REFRESH_WINDOW_HOURS = 2
 
-    @staticmethod
-    def _append_warranty_seat_condition(conditions: List[Any], warranty_required: Optional[bool]) -> None:
-        if warranty_required is None:
-            return
-        conditions.append(Team.warranty_seat_enabled.is_(bool(warranty_required)))
     PLACEHOLDER_ACCOUNT_IDS = {"default", "personal", "none", "null", "me", "self"}
 
     def __init__(self):
@@ -90,6 +90,7 @@ class TeamService:
         account_id: Optional[str],
         identifier: str,
         id_token: Optional[str] = None,
+        team_id: Optional[int] = None,
     ) -> Dict[str, Optional[str]]:
         """
         在 code flow 未直接返回 id_token 时，优先通过 RT/ST 补刷一次，把 id_token 持久化所需数据补全。
@@ -113,7 +114,7 @@ class TeamService:
                 refresh_token,
                 normalized_client_id,
                 db_session,
-                identifier=identifier,
+                identifier=identifier, team_id=team_id,
             )
             if refresh_result.get("success"):
                 hydrated["access_token"] = refresh_result.get("access_token") or hydrated["access_token"]
@@ -130,7 +131,7 @@ class TeamService:
                 session_token,
                 db_session,
                 account_id=normalized_account_id,
-                identifier=identifier,
+                identifier=identifier, team_id=team_id,
             )
             if refresh_result.get("success"):
                 hydrated["access_token"] = refresh_result.get("access_token") or hydrated["access_token"]
@@ -149,7 +150,6 @@ class TeamService:
         team_id: int,
         db_session: AsyncSession,
         pool_type: str = "normal",
-        warranty_required: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         以数据库原子更新的方式预留一个席位。
@@ -164,7 +164,6 @@ class TeamService:
             Team.current_members < Team.max_members,
             or_(Team.expires_at.is_(None), Team.expires_at >= current_time),
         ]
-        self._append_warranty_seat_condition(reserve_conditions, warranty_required)
         reserve_stmt = (
             update(Team)
             .where(*reserve_conditions)
@@ -183,9 +182,6 @@ class TeamService:
                 return {"success": False, "error": f"目标 Team {team_id} 不存在"}
             if team.pool_type != pool_type:
                 return {"success": False, "error": f"目标 Team {team_id} 不属于当前兑换池"}
-            if warranty_required is not None and team.warranty_seat_enabled != bool(warranty_required):
-                mode_label = "已开启质保的 Team" if warranty_required else "未开启质保的 Team"
-                return {"success": False, "error": f"当前兑换码仅可加入{mode_label}"}
             if team.expires_at and team.expires_at < current_time:
                 team.status = "expired"
                 await db_session.flush()
@@ -690,7 +686,7 @@ class TeamService:
             else:
                 refresh_token = encryption_service.decrypt_token(team.refresh_token_encrypted)
                 refresh_result = await self.chatgpt_service.refresh_access_token_with_refresh_token(
-                    refresh_token, team.client_id, db_session, identifier=team.email
+                    refresh_token, team.client_id, db_session, identifier=team.email, team_id=team.id
                 )
                 if refresh_result["success"]:
                     new_at = refresh_result["access_token"]
@@ -714,7 +710,7 @@ class TeamService:
         if team.session_token_encrypted:
             session_token = encryption_service.decrypt_token(team.session_token_encrypted)
             refresh_result = await self.chatgpt_service.refresh_access_token_with_session_token(
-                session_token, db_session, account_id=team.account_id, identifier=team.email
+                session_token, db_session, account_id=team.account_id, identifier=team.email, team_id=team.id
             )
             if refresh_result["success"]:
                 new_at = refresh_result["access_token"]
@@ -826,6 +822,12 @@ class TeamService:
         try:
             from app.services.settings import settings_service
             account_id = self._normalize_account_id(account_id)
+            import_identifier = (
+                email
+                or (self.jwt_parser.extract_email(access_token) if access_token else None)
+                or (self.jwt_parser.extract_email(id_token) if id_token else None)
+                or "default"
+            )
 
             # 0. 如果带有 refresh_token 但未传 client_id，先尝试自动补齐
             if refresh_token and not client_id:
@@ -852,7 +854,7 @@ class TeamService:
                 # 尝试 session_token
                 if session_token:
                     refresh_result = await self.chatgpt_service.refresh_access_token_with_session_token(
-                        session_token, db_session, account_id=account_id, identifier=email or "import"
+                        session_token, db_session, account_id=account_id, identifier=import_identifier
                     )
                     if refresh_result["success"]:
                         access_token = refresh_result["access_token"]
@@ -867,7 +869,7 @@ class TeamService:
                 # 尝试 refresh_token
                 if not is_at_valid and refresh_token and client_id:
                     refresh_result = await self.chatgpt_service.refresh_access_token_with_refresh_token(
-                        refresh_token, client_id, db_session, identifier=email or "import"
+                        refresh_token, client_id, db_session, identifier=import_identifier
                     )
                     if refresh_result["success"]:
                         access_token = refresh_result["access_token"]
@@ -879,6 +881,8 @@ class TeamService:
                         is_at_valid = True
                         logger.info("导入时通过 refresh_token 成功获取 AT")
 
+            if import_identifier == "default" and access_token:
+                import_identifier = self.jwt_parser.extract_email(access_token) or import_identifier
             hydrated_tokens = await self._hydrate_missing_id_token(
                 db_session=db_session,
                 access_token=access_token,
@@ -886,7 +890,7 @@ class TeamService:
                 session_token=session_token,
                 client_id=client_id,
                 account_id=account_id,
-                identifier=email or "import",
+                identifier=import_identifier,
                 id_token=id_token,
             )
             access_token = hydrated_tokens["access_token"]
@@ -1020,13 +1024,15 @@ class TeamService:
                 members_result = await self.chatgpt_service.get_members(
                     access_token,
                     selected_account["account_id"],
-                    db_session
+                    db_session,
+                    identifier=email
                 )
                 
                 invites_result = await self.chatgpt_service.get_invites(
                     access_token,
                     selected_account["account_id"],
-                    db_session
+                    db_session,
+                    identifier=email
                 )
 
                 current_members = 0
@@ -1085,6 +1091,7 @@ class TeamService:
                     id_token_encrypted=encrypted_id_token,
                     refresh_token_encrypted=encrypted_rt,
                     session_token_encrypted=encrypted_st,
+                    proxy_url_encrypted=await get_email_proxy_ciphertext(db_session, email),
                     client_id=client_id,
                     encryption_key_id="default",
                     account_id=selected_account["account_id"],
@@ -1213,6 +1220,13 @@ class TeamService:
 
             # 2. 更新属性
             if email:
+                if normalize_proxy_email(email) != normalize_proxy_email(team.email):
+                    next_proxy = await get_email_proxy_ciphertext(db_session, email)
+                    await preserve_email_proxy_for_siblings(db_session, team)
+                    team.proxy_url_encrypted = next_proxy
+                    team.email = email
+                    # Token hydration below must resolve the new email's proxy before commit.
+                    await db_session.flush()
                 team.email = email
             
             if team_name is not None:
@@ -1282,7 +1296,7 @@ class TeamService:
                     session_token=current_session_token,
                     client_id=team.client_id,
                     account_id=team.account_id,
-                    identifier=team.email or f"team_{team_id}",
+                    identifier=team.email or f"team_{team_id}", team_id=team.id,
                     id_token=current_id_token,
                 )
                 new_access_token = hydrated_tokens["access_token"]
@@ -1559,12 +1573,12 @@ class TeamService:
 
     @staticmethod
     def _normalize_team_import_item(item: Dict[str, Any]) -> Optional[Dict[str, Optional[str]]]:
-        """归一化 CLIProxyAPI 认证文件及历史 Team JSON 格式。"""
+        """归一化扁平、嵌套及历史 Team JSON 导入格式。"""
         if not isinstance(item, dict):
             return None
 
-        # CLIProxyAPI 当前写出的 Codex 文件是扁平对象；其读取器同时兼容
-        # {"token": {"access_token": ...}}，部分工具还会再包一层 metadata。
+        # 同时兼容扁平 Token 对象、{"token": {"access_token": ...}}
+        # 以及再包一层 metadata 的历史导入格式。
         sources: List[Dict[str, Any]] = []
         pending = [item]
         seen = set()
@@ -1758,7 +1772,7 @@ class TeamService:
             account_result = await self.chatgpt_service.get_account_info(
                 access_token,
                 db_session,
-                identifier=team.email
+                identifier=team.email, team_id=team.id
             )
 
             if not account_result["success"]:
@@ -1783,7 +1797,7 @@ class TeamService:
                             )
 
                         # 使用新 Token 再次尝试
-                        account_result = await self.chatgpt_service.get_account_info(new_token, db_session, identifier=team.email)
+                        account_result = await self.chatgpt_service.get_account_info(new_token, db_session, identifier=team.email, team_id=team.id)
                         if account_result["success"]:
                             logger.info(f"Team {team.id} 自动刷新 Token 后重试同步成功")
                         else:
@@ -1859,19 +1873,19 @@ class TeamService:
                     access_token,
                     current_account["account_id"],
                     db_session,
-                    identifier=team.email
+                    identifier=team.email, team_id=team.id
                 ),
                 self.chatgpt_service.get_invites(
                     access_token,
                     current_account["account_id"],
                     db_session,
-                    identifier=team.email
+                    identifier=team.email, team_id=team.id
                 ),
                 self.chatgpt_service.get_account_settings(
                     access_token,
                     current_account["account_id"],
                     db_session,
-                    identifier=team.email
+                    identifier=team.email, team_id=team.id
                 ),
             )
 
@@ -2213,7 +2227,8 @@ class TeamService:
             members_result = await self.chatgpt_service.get_members(
                 access_token,
                 team.account_id,
-                db_session
+                db_session,
+                identifier=team.email, team_id=team.id
             )
 
             if not members_result["success"]:
@@ -2243,7 +2258,8 @@ class TeamService:
             invites_result = await self.chatgpt_service.get_invites(
                 access_token,
                 team.account_id,
-                db_session
+                db_session,
+                identifier=team.email, team_id=team.id
             )
             
             if not invites_result["success"]:
@@ -2365,7 +2381,7 @@ class TeamService:
                 team.account_id,
                 email,
                 db_session,
-                identifier=team.email
+                identifier=team.email, team_id=team.id
             )
 
             if not revoke_result["success"]:
@@ -2521,7 +2537,7 @@ class TeamService:
                 team.account_id,
                 normalized_email,
                 db_session,
-                identifier=team.email
+                identifier=team.email, team_id=team.id
             )
 
             if not invite_result["success"]:
@@ -2901,7 +2917,7 @@ class TeamService:
                 team.account_id,
                 user_id,
                 db_session,
-                identifier=team.email
+                identifier=team.email, team_id=team.id
             )
 
             if not delete_result["success"]:
@@ -2982,7 +2998,7 @@ class TeamService:
                 "codex_device_code_auth",
                 True,
                 db_session,
-                identifier=team.email
+                identifier=team.email, team_id=team.id
             )
 
             if not result["success"]:
@@ -2999,35 +3015,10 @@ class TeamService:
             logger.exception("开启设备身份验证失败")
             return {"success": False, "error": "开启设备身份验证失败，请稍后重试"}
 
-    async def set_warranty_seat_enabled(
-        self,
-        team_id: int,
-        enabled: bool,
-        db_session: AsyncSession,
-    ) -> Dict[str, Any]:
-        try:
-            team = await db_session.get(Team, team_id)
-            if not team:
-                return {"success": False, "error": f"Team ID {team_id} 不存在"}
-
-            team.warranty_seat_enabled = bool(enabled)
-            await db_session.commit()
-            return {
-                "success": True,
-                "enabled": team.warranty_seat_enabled,
-                "message": "质保车位已开启" if team.warranty_seat_enabled else "质保车位已关闭",
-                "error": None,
-            }
-        except Exception:
-            await db_session.rollback()
-            logger.exception("更新 Team 质保车位开关失败")
-            return {"success": False, "error": "更新质保车位失败，请稍后重试"}
-
     async def get_available_teams(
         self,
         db_session: AsyncSession,
         pool_type: str = "normal",
-        warranty_required: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         获取可用的 Team 列表 (用于用户兑换页面)
@@ -3044,8 +3035,8 @@ class TeamService:
                 Team.status == "active",
                 Team.current_members < Team.max_members,
                 Team.pool_type == pool_type,
+                or_(Team.expires_at.is_(None), Team.expires_at >= get_now()),
             ]
-            self._append_warranty_seat_condition(conditions, warranty_required)
             stmt = select(Team).where(*conditions)
             result = await db_session.execute(stmt)
             teams = result.scalars().all()
@@ -3157,7 +3148,6 @@ class TeamService:
                 "status": team.status,
                 "account_role": team.account_role,
                 "device_code_auth_enabled": team.device_code_auth_enabled,
-                "warranty_seat_enabled": team.warranty_seat_enabled,
                 "last_sync": team.last_sync.isoformat() if team.last_sync else None,
                 "created_at": team.created_at.isoformat() if team.created_at else None
             }
@@ -3270,7 +3260,6 @@ class TeamService:
                     "max_members": team.max_members,
                     "status": team.status,
                     "device_code_auth_enabled": getattr(team, 'device_code_auth_enabled', False),
-                    "warranty_seat_enabled": getattr(team, "warranty_seat_enabled", False),
                     "last_sync": team.last_sync.isoformat() if team.last_sync else None,
                     "created_at": team.created_at.isoformat() if team.created_at else None,
                     "pool_type": getattr(team, "pool_type", "normal")
@@ -3376,6 +3365,7 @@ class TeamService:
             await db_session.execute(update_stmt)
 
             # 2. 删除 Team (级联删除 team_accounts 和 redemption_records)
+            await preserve_email_proxy_for_siblings(db_session, team)
             await db_session.delete(team)
             await db_session.commit()
 
