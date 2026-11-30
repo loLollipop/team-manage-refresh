@@ -4,7 +4,7 @@ from app.services.team import TeamService
 
 
 class TeamImportNormalizationTests(unittest.TestCase):
-    def test_cli_proxy_api_flat_auth_file(self):
+    def test_flat_token_object_is_supported(self):
         item = {
             "type": "codex",
             "access_token": " at-flat ",

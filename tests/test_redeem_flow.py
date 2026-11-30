@@ -52,10 +52,6 @@ class StubTeamService:
         self.released_team_ids = []
 
     @staticmethod
-    def _append_warranty_seat_condition(conditions, warranty_required):
-        return None
-
-    @staticmethod
     def _normalize_member_email(email):
         if not email:
             return ""
@@ -73,7 +69,7 @@ class StubTeamService:
         return {"success": True, "member_emails": [], "error": None}
 
 
-    async def reserve_seat_if_available(self, team_id, db_session, pool_type="normal", warranty_required=None):
+    async def reserve_seat_if_available(self, team_id, db_session, pool_type="normal"):
         queued = self.reserve_results.get(team_id) or []
         if queued:
             result = queued.pop(0)
@@ -91,9 +87,6 @@ class StubTeamService:
         team = await db_session.get(Team, team_id)
         if not team or team.pool_type != pool_type or team.status != "active":
             return {"success": False, "error": f"目标 Team {team_id} 不可用"}
-        if warranty_required is not None and team.warranty_seat_enabled != bool(warranty_required):
-            mode_label = "已开启质保的 Team" if warranty_required else "未开启质保的 Team"
-            return {"success": False, "error": f"当前兑换码仅可加入{mode_label}"}
         if team.current_members >= team.max_members:
             team.status = "full"
             return {"success": False, "error": "该 Team 已满, 请选择其他 Team 尝试"}
@@ -156,8 +149,12 @@ class StubTeamService:
 class StubChatGPTService:
     def __init__(self, invite_results):
         self.invite_results = invite_results
+        self.invite_calls = []
+        self.invite_contexts = []
 
-    async def send_invite(self, access_token, account_id, email, db_session, identifier="default"):
+    async def send_invite(self, access_token, account_id, email, db_session, identifier="default", team_id=None):
+        self.invite_calls.append((account_id, email))
+        self.invite_contexts.append((identifier, team_id))
         team_results = self.invite_results.get(account_id, [])
         if team_results:
             result = team_results.pop(0)
@@ -2102,14 +2099,14 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
             session.add_all([team_1, team_2, code])
             await session.commit()
 
-    async def _seed_warranty_routing_data(self):
+    async def _seed_legacy_seat_data(self):
         async with self.session_factory() as session:
             warranty_team = Team(
                 id=11,
                 email="warranty-owner@example.com",
                 access_token_encrypted="token-11",
                 account_id="acct-11",
-                team_name="Warranty Team",
+                team_name="Legacy Enabled Team",
                 current_members=1,
                 max_members=6,
                 status="active",
@@ -2121,7 +2118,7 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
                 email="normal-owner@example.com",
                 access_token_encrypted="token-12",
                 account_id="acct-12",
-                team_name="Normal Team",
+                team_name="Legacy Disabled Team",
                 current_members=1,
                 max_members=6,
                 status="active",
@@ -2235,103 +2232,197 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0].team_id, 2)
 
-    async def test_get_all_teams_includes_warranty_seat_flag(self):
-        await self._seed_warranty_routing_data()
+    async def test_team_dtos_omit_retired_seat_flag_and_keep_device_auth(self):
+        await self._seed_legacy_seat_data()
         team_service = TeamService()
 
         async with self.session_factory() as session:
+            team = await session.get(Team, 11)
+            team.device_code_auth_enabled = True
+            await session.commit()
             result = await team_service.get_all_teams(session, per_page=20, pool_type="normal")
 
-        self.assertTrue(result["success"])
-        team_flags = {team["id"]: team["warranty_seat_enabled"] for team in result["teams"]}
-        self.assertTrue(team_flags[11])
-        self.assertFalse(team_flags[12])
-
-    async def test_set_warranty_seat_enabled_updates_team_flag(self):
-        await self._seed_warranty_routing_data()
-        team_service = TeamService()
-
-        async with self.session_factory() as session:
-            result = await team_service.set_warranty_seat_enabled(12, True, session)
             self.assertTrue(result["success"])
-            refreshed_team = await session.get(Team, 12)
-            self.assertTrue(refreshed_team.warranty_seat_enabled)
+            self.assertEqual({team["id"] for team in result["teams"]}, {11, 12})
+            for team_data in result["teams"]:
+                self.assertNotIn("warranty_seat_enabled", team_data)
+                self.assertEqual(team_data["device_code_auth_enabled"], team_data["id"] == 11)
 
-    async def test_verify_code_only_returns_warranty_teams_for_warranty_code(self):
-        await self._seed_warranty_routing_data()
+            with patch("app.services.team.encryption_service.decrypt_token", return_value="token"):
+                for team_id in (11, 12):
+                    detail = await team_service.get_team_by_id(team_id, session)
+                    self.assertTrue(detail["success"])
+                    self.assertNotIn("warranty_seat_enabled", detail["team"])
+                    self.assertEqual(detail["team"]["device_code_auth_enabled"], team_id == 11)
+
+    async def test_unified_pool_lists_both_legacy_flags_for_both_code_types(self):
+        await self._seed_legacy_seat_data()
         service = RedeemFlowService()
 
         async with self.session_factory() as session:
-            result = await service.verify_code_and_get_teams("WARRANTY-CODE-0001", session)
+            for code in ("WARRANTY-CODE-0001", "NORMAL-CODE-0001"):
+                with self.subTest(code=code):
+                    result = await service.verify_code_and_get_teams(code, session)
+                    self.assertTrue(result["success"])
+                    self.assertTrue(result["valid"])
+                    self.assertEqual({team["id"] for team in result["teams"]}, {11, 12})
 
-        self.assertTrue(result["success"])
-        self.assertTrue(result["valid"])
-        self.assertEqual([team["id"] for team in result["teams"]], [11])
-
-    async def test_verify_code_only_returns_non_warranty_teams_for_normal_code(self):
-        await self._seed_warranty_routing_data()
+    async def _assert_cross_marker_redemption(self, code, target_id, *, manual):
         service = RedeemFlowService()
+        service.chatgpt_service = StubChatGPTService({})
+        email = f"user-{target_id}@example.com"
 
         async with self.session_factory() as session:
-            result = await service.verify_code_and_get_teams("NORMAL-CODE-0001", session)
-
-        self.assertTrue(result["success"])
-        self.assertTrue(result["valid"])
-        self.assertEqual([team["id"] for team in result["teams"]], [12])
-
-    async def test_auto_select_routes_warranty_code_to_warranty_team(self):
-        await self._seed_warranty_routing_data()
-        service = RedeemFlowService()
-        service.chatgpt_service = StubChatGPTService(
-            {"acct-11": [{"success": True, "data": {"account_invites": [{"email": "warranty-user@example.com"}]}}]}
-        )
-
-        async with self.session_factory() as session:
+            before = await session.get(Team, target_id)
+            original_members = before.current_members
+            original_flag = before.warranty_seat_enabled
             with patch.object(service.team_service, "ensure_access_token", new=self._return_token), \
                  patch("app.services.redeem_flow.asyncio.create_task", side_effect=self._close_coro):
                 result = await service.redeem_and_join_team(
-                    email="warranty-user@example.com",
-                    code="WARRANTY-CODE-0001",
-                    team_id=None,
+                    email=email,
+                    code=code,
+                    team_id=target_id if manual else None,
                     db_session=session,
                 )
 
-            self.assertTrue(result["success"])
-            self.assertEqual(result["team_info"]["id"], 11)
+            self.assertTrue(result["success"], result.get("error"))
+            self.assertEqual(result["team_info"]["id"], target_id)
+            self.assertEqual(service.chatgpt_service.invite_calls, [(f"acct-{target_id}", email)])
+            self.assertEqual(service.chatgpt_service.invite_contexts, [(before.email, target_id)])
 
-            code = (await session.execute(
-                select(RedemptionCode).where(RedemptionCode.code == "WARRANTY-CODE-0001")
+            redeemed_code = (await session.execute(
+                select(RedemptionCode).where(RedemptionCode.code == code)
             )).scalar_one()
-            self.assertEqual(code.used_team_id, 11)
+            self.assertEqual(redeemed_code.status, "used")
+            self.assertEqual(redeemed_code.used_team_id, target_id)
+            self.assertEqual(redeemed_code.used_by_email, email)
+            self.assertIsNotNone(redeemed_code.used_at)
+            if redeemed_code.has_warranty:
+                self.assertEqual(
+                    redeemed_code.warranty_expires_at,
+                    redeemed_code.used_at + timedelta(days=30),
+                )
+            else:
+                self.assertIsNone(redeemed_code.warranty_expires_at)
 
-    async def test_manual_team_selection_rejects_mismatched_warranty_mode_without_consuming_code(self):
-        await self._seed_warranty_routing_data()
-        service = RedeemFlowService()
-        service.chatgpt_service = StubChatGPTService({})
+            target = await session.get(Team, target_id)
+            self.assertEqual(target.current_members, original_members + 1)
+            self.assertEqual(target.warranty_seat_enabled, original_flag)
+            self.assertEqual(target.status, "full" if target.current_members == target.max_members else "active")
 
+            record = (await session.execute(
+                select(RedemptionRecord).where(RedemptionRecord.code == code)
+            )).scalar_one()
+            self.assertEqual(record.team_id, target_id)
+            self.assertEqual(record.email, email)
+            self.assertEqual(record.is_warranty_redemption, redeemed_code.has_warranty)
+            mapping = (await session.execute(
+                select(TeamEmailMapping).where(
+                    TeamEmailMapping.team_id == target_id,
+                    TeamEmailMapping.email == email,
+                )
+            )).scalar_one()
+            self.assertEqual(mapping.status, "invited")
+
+    async def test_unified_auto_selection_redeems_across_both_legacy_flags(self):
+        await self._seed_legacy_seat_data()
+        for code, target_id in [("WARRANTY-CODE-0001", 12), ("NORMAL-CODE-0001", 11)]:
+            async with self.session_factory() as session:
+                for team_id in (11, 12):
+                    team = await session.get(Team, team_id)
+                    team.status = "active" if team_id == target_id else "full"
+                await session.commit()
+            with self.subTest(code=code):
+                await self._assert_cross_marker_redemption(code, target_id, manual=False)
+
+    async def test_unified_manual_selection_redeems_across_both_legacy_flags(self):
+        await self._seed_legacy_seat_data()
         async with self.session_factory() as session:
-            with patch.object(service.team_service, "ensure_access_token", new=self._return_token):
-                result = await service.redeem_and_join_team(
-                    email="wrong-target@example.com",
-                    code="WARRANTY-CODE-0001",
-                    team_id=12,
-                    db_session=session,
+            for team_id in (11, 12):
+                team = await session.get(Team, team_id)
+                team.max_members = 2
+            await session.commit()
+
+        for code, target_id in [("WARRANTY-CODE-0001", 12), ("NORMAL-CODE-0001", 11)]:
+            with self.subTest(code=code):
+                await self._assert_cross_marker_redemption(code, target_id, manual=True)
+
+    async def test_unified_pool_keeps_capacity_expiration_status_and_pool_restrictions(self):
+        await self._seed_legacy_seat_data()
+        service = RedeemFlowService()
+        async with self.session_factory() as session:
+            for team_id, values in [
+                (21, {"current_members": 6}),
+                (22, {"expires_at": get_now() - timedelta(days=1)}),
+                (23, {"pool_type": "welfare"}),
+                (24, {"status": "banned"}),
+            ]:
+                team_data = dict(
+                    id=team_id,
+                    email=f"owner-{team_id}@example.com",
+                    access_token_encrypted="token",
+                    current_members=1,
+                    max_members=6,
+                    status="active",
+                    pool_type="normal",
+                    warranty_seat_enabled=True,
                 )
+                team_data.update(values)
+                session.add(Team(**team_data))
+            await session.commit()
 
-            self.assertFalse(result["success"])
-            self.assertIn("仅可加入已开启质保的 Team", result["error"])
+            for code in ("WARRANTY-CODE-0001", "NORMAL-CODE-0001"):
+                listed = await service.verify_code_and_get_teams(code, session)
+                self.assertTrue(listed["success"])
+                self.assertEqual({team["id"] for team in listed["teams"]}, {11, 12})
 
-            code = (await session.execute(
-                select(RedemptionCode).where(RedemptionCode.code == "WARRANTY-CODE-0001")
-            )).scalar_one()
-            self.assertEqual(code.status, "unused")
-            self.assertIsNone(code.used_team_id)
+            selected = await service.select_team_auto(session, exclude_team_ids=[11, 12])
+            self.assertFalse(selected["success"])
+            for team_id, expected_error in [(21, "已满"), (22, "已过期"), (23, "不属于当前兑换池"), (24, "不可用")]:
+                with self.subTest(team_id=team_id):
+                    reserved = await service.team_service.reserve_seat_if_available(team_id, session)
+                    self.assertFalse(reserved["success"])
+                    self.assertIn(expected_error, reserved["error"])
+            welfare = await service.team_service.get_available_teams(session, pool_type="welfare")
+            self.assertEqual({team["id"] for team in welfare["teams"]}, {23})
 
-            team = await session.get(Team, 12)
-            self.assertEqual(team.current_members, 1)
+    async def test_cross_marker_invite_failure_releases_seat_and_preserves_code(self):
+        await self._seed_legacy_seat_data()
+        for code, target_id in [("WARRANTY-CODE-0001", 12), ("NORMAL-CODE-0001", 11)]:
+            service = RedeemFlowService()
+            service.chatgpt_service = StubChatGPTService({
+                f"acct-{target_id}": [{"success": False, "error": "invitation blocked"}],
+            })
+            async with self.session_factory() as session:
+                target = await session.get(Team, target_id)
+                target.max_members = 2
+                await session.commit()
+                with patch.object(service.team_service, "ensure_access_token", new=self._return_token), \
+                     patch("app.services.redeem_flow.asyncio.sleep", new=self._noop_async):
+                    result = await service.redeem_and_join_team(
+                        email="failed-invite@example.com",
+                        code=code,
+                        team_id=target_id,
+                        db_session=session,
+                    )
 
-            records = (await session.execute(select(RedemptionRecord))).scalars().all()
-            self.assertEqual(records, [])
+                self.assertFalse(result["success"])
+                self.assertTrue(service.chatgpt_service.invite_calls)
+                stored_code = (await session.execute(
+                    select(RedemptionCode).where(RedemptionCode.code == code)
+                )).scalar_one()
+                self.assertEqual(stored_code.status, "unused")
+                self.assertIsNone(stored_code.used_team_id)
+                self.assertIsNone(stored_code.used_at)
+                self.assertIsNone(stored_code.warranty_expires_at)
+                target = await session.get(Team, target_id)
+                self.assertEqual(target.current_members, 1)
+                self.assertEqual(target.warranty_seat_enabled, target_id == 11)
+
+                records = (await session.execute(select(RedemptionRecord))).scalars().all()
+                self.assertEqual(records, [])
+                mappings = (await session.execute(select(TeamEmailMapping))).scalars().all()
+                self.assertEqual(mappings, [])
 
     async def test_sync_reconcile_requires_three_misses_before_removed(self):
         await self._seed_basic_data()

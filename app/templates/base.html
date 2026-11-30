@@ -35,7 +35,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="/static/css/style.css?v=20260429-ui-style-toggle">
+    <link rel="stylesheet" href="/static/css/style.css?v=20261130-auth-mobile">
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
     {% block extra_css %}{% endblock %}
@@ -649,7 +649,7 @@
                             <div class="form-group">
                                 <label>ID Token</label>
                                 <input type="text" name="idToken" class="form-control" placeholder="eyJhbGciOiJSUzI1Ni...">
-                                <small class="form-text">建议填写，一键获取 Token 时会自动带上，用于推送到 CliproxyAPI</small>
+                                <small class="form-text">可选，一键获取 Token 时自动填入并随账号保存</small>
                             </div>
                             <div class="form-group">
                                 <label>Refresh Token (RT)</label>
@@ -664,7 +664,7 @@
                             <div class="form-group">
                                 <label>Client ID</label>
                                 <input type="text" name="clientId" class="form-control" placeholder="Client ID">
-                                <small class="form-text">使用 Refresh Token 时必填</small>
+                                <small class="form-text">用于 OAuth 授权和通过 Refresh Token 换取新 AT</small>
                             </div>
                             <div class="form-group">
                                 <label>邮箱</label>
@@ -776,7 +776,6 @@ eyJ..."></textarea>
                         <div class="form-group" id="single-warranty-days-group" style="display: none;">
                             <label>质保时长 (天) *</label>
                             <input type="number" name="warrantyDays" class="form-control" value="30" min="1" max="3650">
-                            <small class="form-text" style="display: block; margin-top: 8px; color: var(--warning, #c96a28);">已开启质保兑换码。请先在目标 Team 上开启质保车位模式，否则该兑换码将无法加入质保车位。</small>
                         </div>
                         <button type="submit" class="btn btn-primary">生成兑换码</button>
                     </form>
@@ -812,7 +811,6 @@ eyJ..."></textarea>
                         <div class="form-group" id="batch-warranty-days-group" style="display: none;">
                             <label>质保时长 (天) *</label>
                             <input type="number" name="warrantyDays" class="form-control" value="30" min="1" max="3650">
-                            <small class="form-text" style="display: block; margin-top: 8px; color: var(--warning, #c96a28);">已开启质保兑换码。请先在目标 Team 上开启质保车位模式，否则该兑换码将无法加入质保车位。</small>
                         </div>
                         <button type="submit" class="btn btn-primary">批量生成</button>
                     </form>

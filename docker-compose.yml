@@ -12,3 +12,5 @@ services:
     restart: always
     environment:
       - DATABASE_URL=sqlite+aiosqlite:////app/data/team_manage.db
+      - APP_PORT=${APP_PORT:-8008}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}

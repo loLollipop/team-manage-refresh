@@ -115,6 +115,11 @@ def run_auto_migration():
             cursor.execute("ALTER TABLE teams ADD COLUMN client_id VARCHAR(100)")
             migrations_applied.append("teams.client_id")
 
+        if not column_exists(cursor, "teams", "proxy_url_encrypted"):
+            logger.info("添加 teams.proxy_url_encrypted 字段")
+            cursor.execute("ALTER TABLE teams ADD COLUMN proxy_url_encrypted TEXT")
+            migrations_applied.append("teams.proxy_url_encrypted")
+
         if not column_exists(cursor, "teams", "error_count"):
             logger.info("添加 teams.error_count 字段")
             cursor.execute("ALTER TABLE teams ADD COLUMN error_count INTEGER DEFAULT 0")
@@ -136,6 +141,7 @@ def run_auto_migration():
             cursor.execute("ALTER TABLE teams ADD COLUMN pool_type VARCHAR(20) DEFAULT 'normal'")
             migrations_applied.append("teams.pool_type")
 
+        # 已退役字段仍保留建列迁移，以兼容历史数据库和 ORM 模型。
         if not column_exists(cursor, "teams", "warranty_seat_enabled"):
             logger.info("添加 teams.warranty_seat_enabled 字段")
             cursor.execute("ALTER TABLE teams ADD COLUMN warranty_seat_enabled BOOLEAN DEFAULT 0")

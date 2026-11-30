@@ -3,29 +3,23 @@
 创建所有表并插入默认数据
 """
 import asyncio
-import bcrypt
 from sqlalchemy import select
-from app.database import init_db, AsyncSessionLocal
+from app.database import init_db, close_db, AsyncSessionLocal
 from app.models import Setting
 from app.config import settings
+from app.services.auth import auth_service
 
 
 async def create_default_settings():
     """创建默认系统设置"""
     async with AsyncSessionLocal() as session:
         # 检查是否已经初始化
-        result = await session.execute(select(Setting).where(Setting.key == "initialized"))
-        existing = result.scalar_one_or_none()
+        result = await session.execute(select(Setting.key))
+        existing_keys = set(result.scalars())
 
-        if existing:
+        if "initialized" in existing_keys:
             print("数据库已经初始化,跳过默认数据插入")
             return
-
-        # 生成管理员密码哈希
-        password_hash = bcrypt.hashpw(
-            settings.admin_password.encode('utf-8'),
-            bcrypt.gensalt()
-        ).decode('utf-8')
 
         # 默认设置
         default_settings = [
@@ -33,11 +27,6 @@ async def create_default_settings():
                 key="initialized",
                 value="true",
                 description="数据库初始化标记"
-            ),
-            Setting(
-                key="admin_password_hash",
-                value=password_hash,
-                description="管理员密码哈希"
             ),
             Setting(
                 key="proxy",
@@ -111,7 +100,14 @@ async def create_default_settings():
             ),
         ]
 
-        session.add_all(default_settings)
+        if "admin_password_hash" not in existing_keys:
+            default_settings.append(Setting(
+                key="admin_password_hash",
+                value=auth_service.hash_password(settings.admin_password),
+                description="管理员密码哈希"
+            ))
+
+        session.add_all(setting for setting in default_settings if setting.key not in existing_keys)
         await session.commit()
         print("默认设置已创建")
 
@@ -120,14 +116,17 @@ async def main():
     """主函数"""
     print("开始初始化数据库...")
 
-    # 创建所有表
-    await init_db()
-    print("数据库表创建完成")
+    try:
+        # 创建所有表
+        await init_db()
+        print("数据库表创建完成")
 
-    # 插入默认数据
-    await create_default_settings()
+        # 插入默认数据
+        await create_default_settings()
 
-    print("数据库初始化完成!")
+        print("数据库初始化完成!")
+    finally:
+        await close_db()
 
 
 if __name__ == "__main__":

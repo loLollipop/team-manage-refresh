@@ -382,10 +382,13 @@ async def lifespan(app: FastAPI):
     """
     logger.info("系统正在启动，正在初始化数据库...")
     # 默认密钥 / 密码使用预警（不强制退出，避免阻断开发环境）
-    if settings.secret_key == "your-secret-key-here-change-in-production":
+    if settings.effective_session_secret_key == "your-secret-key-here-change-in-production":
         logger.warning(
-            "检测到 secret_key 仍为默认值，请在生产环境通过 SECRET_KEY 环境变量覆盖，"
-            "否则 Session 与 Token 加密都不安全。"
+            "检测到 Session 签名密钥仍为默认值，请在生产环境配置 SESSION_SECRET_KEY。"
+        )
+    if settings.effective_encryption_key == "your-secret-key-here-change-in-production":
+        logger.warning(
+            "检测到 Token 加密密钥仍为默认值，请在生产环境配置 ENCRYPTION_KEY。"
         )
     if settings.admin_password == "admin123":
         logger.warning(
@@ -398,13 +401,7 @@ async def lifespan(app: FastAPI):
             "否则 Session Cookie 可能被明文传输。"
         )
     try:
-        # 0. 仅在 sqlite 驱动时才尝试创建数据库目录；非文件型数据库（如 mysql/postgres）没有路径概念。
-        if settings.database_url.startswith("sqlite"):
-            db_file = settings.database_url.split("///")[-1]
-            if db_file:
-                Path(db_file).parent.mkdir(parents=True, exist_ok=True)
-
-        # 1. 创建数据库表
+        # 1. 创建数据库目录和表
         await init_db()
         
         # 2. 运行自动数据库迁移
@@ -413,7 +410,8 @@ async def lifespan(app: FastAPI):
         
         # 3. 初始化管理员密码（如果不存在）
         async with AsyncSessionLocal() as session:
-            await auth_service.initialize_admin_password(session)
+            if not await auth_service.initialize_admin_password(session):
+                raise RuntimeError("管理员密码初始化失败")
 
         # 4. 启动定时任务（间隔支持系统设置动态配置）
         interval = await configure_proactive_refresh_job_from_settings()
@@ -477,7 +475,8 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     # 默认返回 JSON 响应（FastAPI 的默认行为）
     return JSONResponse(
         status_code=exc.status_code,
-        content={"detail": exc.detail}
+        content={"detail": exc.detail},
+        headers=exc.headers,
     )
 
 # 配置 Session 中间件

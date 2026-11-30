@@ -53,6 +53,8 @@ def mask_proxy_url(proxy: Optional[str]) -> str:
         if parsed.password is not None:
             credentials = f"{credentials}:***"
         host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
         if parsed.port:
             host = f"{host}:{parsed.port}"
         netloc = f"{credentials}@{host}"

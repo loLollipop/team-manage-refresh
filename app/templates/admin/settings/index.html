@@ -23,6 +23,7 @@
         <div class="settings-nav-group">
             <div class="settings-nav-group-title">运行与网络</div>
             <a href="#settings-proxy" class="settings-nav-pill settings-nav-link" data-target="settings-proxy">代理配置</a>
+            <a href="#settings-fingerprint" class="settings-nav-pill settings-nav-link" data-target="settings-fingerprint">指纹配置</a>
             <a href="#settings-log" class="settings-nav-pill settings-nav-link" data-target="settings-log">日志级别</a>
             <a href="#settings-webhook" class="settings-nav-pill settings-nav-link" data-target="settings-webhook">库存预警</a>
         </div>
@@ -36,7 +37,6 @@
             <div class="settings-nav-group-title">业务规则</div>
             <a href="#settings-warranty" class="settings-nav-pill settings-nav-link" data-target="settings-warranty">质保设置</a>
             <a href="#settings-team-import" class="settings-nav-pill settings-nav-link" data-target="settings-team-import">Team 导入</a>
-            <a href="#settings-cliproxyapi" class="settings-nav-pill settings-nav-link" data-target="settings-cliproxyapi">CliproxyAPI 推送</a>
         </div>
         <div class="settings-nav-group">
             <div class="settings-nav-group-title">账户与外观</div>
@@ -59,7 +59,7 @@
                 <input type="checkbox" id="proxyEnabled" name="enabled" {% if proxy_enabled %}checked{% endif %}>
                 <span>启用代理</span>
             </label>
-            <p class="form-help">出站请求将经代理转发，包括 ChatGPT / CliproxyAPI / Webhook。</p>
+            <p class="form-help">出站请求将经代理转发，包括 ChatGPT / Webhook。</p>
         </div>
 
         <div class="form-group">
@@ -70,6 +70,35 @@
         </div>
 
         <button type="submit" class="btn btn-primary">保存代理配置</button>
+    </form>
+</div>
+
+<!-- 指纹配置 -->
+<div class="content-section settings-panel" id="settings-fingerprint">
+    <div class="section-header">
+        <h3>指纹配置</h3>
+    </div>
+    <form id="fingerprintForm" class="settings-form">
+        <div class="form-group">
+            <label for="fingerprintMode">使用方式</label>
+            <select id="fingerprintMode" class="form-control">
+                <option value="fixed" {% if fingerprint_mode == 'fixed' %}selected{% endif %}>固定浏览器预设</option>
+                <option value="random" {% if fingerprint_mode == 'random' %}selected{% endif %}>按账号随机生成并固定复用</option>
+            </select>
+            <p class="form-help">随机模式按账号邮箱生成 TLS 指纹，后续请求、Token 刷新和服务重启保持一致，不会每次请求更换。同邮箱下的多个 Team 共用指纹。</p>
+        </div>
+        <div class="form-group" id="fingerprintPresetGroup">
+            <label for="fingerprintProfile">浏览器预设</label>
+            <select id="fingerprintProfile" class="form-control">
+                {% for preset in fingerprint_presets %}
+                <option value="{{ preset }}" {% if fingerprint_profile == preset %}selected{% endif %}>{{ preset }}{% if preset == 'chrome110' %}（默认）{% endif %}</option>
+                {% endfor %}
+            </select>
+            <p class="form-help">固定模式所有账号使用所选预设；未配置时沿用 chrome110。</p>
+        </div>
+        <p class="form-help">保存后下次请求生效。切回随机模式仍复用原分配。随机模式下，首次授权或刷新尚未识别邮箱时，先使用默认指纹。</p>
+        <p class="form-help">此配置影响本项目的 ChatGPT 和 Token 请求。网络出口默认使用全局代理；在任意 Team 操作区保存或恢复代理，会同步同邮箱全部 Team。Webhook 不使用浏览器指纹。</p>
+        <button type="submit" class="btn btn-primary">保存指纹配置</button>
     </form>
 </div>
 
@@ -310,31 +339,6 @@
     </form>
 </div>
 
-<!-- CliproxyAPI 推送配置 -->
-<div class="content-section settings-panel" id="settings-cliproxyapi">
-    <div class="section-header">
-        <h3>CliproxyAPI 推送</h3>
-    </div>
-
-    <form id="cliproxyapiForm" class="settings-form">
-        <div class="form-group">
-            <label for="cliproxyapiBaseUrl">站点地址</label>
-            <input type="text" id="cliproxyapiBaseUrl" name="base_url" value="{{ cliproxyapi_base_url or '' }}"
-                placeholder="https://cli-proxy-api.example.com" class="form-control">
-            <p class="form-help">站点根地址，保存时自动去尾部斜杠。</p>
-        </div>
-
-        <div class="form-group">
-            <label for="cliproxyapiApiKey">管理密钥</label>
-            <input type="password" id="cliproxyapiApiKey" name="api_key" value="{{ cliproxyapi_api_key or '' }}"
-                placeholder="Bearer 管理密钥中的原始 token 值" class="form-control">
-            <p class="form-help">推送 Team 配置时调用 `/v0/management/auth-files` 所用密钥。</p>
-        </div>
-
-        <button type="submit" class="btn btn-primary">保存 CliproxyAPI 配置</button>
-    </form>
-</div>
-
 <!-- 界面风格 -->
 <div class="content-section settings-panel" id="settings-ui-style">
     <div class="section-header">
@@ -523,6 +527,34 @@
             }
         } catch (error) {
             showToast('网络错误', 'error');
+        }
+    });
+
+    const fingerprintMode = document.getElementById('fingerprintMode');
+    const fingerprintProfile = document.getElementById('fingerprintProfile');
+    function updateFingerprintPreset() {
+        const random = fingerprintMode.value === 'random';
+        document.getElementById('fingerprintPresetGroup').hidden = random;
+        fingerprintProfile.disabled = random;
+    }
+    fingerprintMode.addEventListener('change', updateFingerprintPreset);
+    updateFingerprintPreset();
+    document.getElementById('fingerprintForm').addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const button = event.submitter;
+        button.disabled = true;
+        try {
+            const response = await fetch('/admin/settings/fingerprint', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ mode: fingerprintMode.value, profile: fingerprintProfile.value })
+            });
+            const data = await response.json();
+            showToast(data.message || data.error || data.detail || '保存失败', response.ok && data.success ? 'success' : 'error');
+        } catch (error) {
+            showToast('网络错误', 'error');
+        } finally {
+            button.disabled = false;
         }
     });
 
@@ -787,50 +819,6 @@
 
             if (response.ok && data.success) {
                 showToast(data.message || 'Team 导入配置已保存', 'success');
-            } else {
-                showToast(data.error || '保存失败', 'error');
-            }
-        } catch (error) {
-            showToast('网络错误', 'error');
-        }
-    });
-
-    // CliproxyAPI 推送配置表单
-    document.getElementById('cliproxyapiForm').addEventListener('submit', async (e) => {
-        e.preventDefault();
-
-        const base_url = document.getElementById('cliproxyapiBaseUrl').value.trim();
-        const api_key = document.getElementById('cliproxyapiApiKey').value.trim();
-
-        if (!base_url) {
-            showToast('请输入 CliproxyAPI 站点地址', 'error');
-            return;
-        }
-
-        if (!/^https?:\/\//i.test(base_url)) {
-            showToast('CliproxyAPI 地址必须以 http:// 或 https:// 开头', 'error');
-            return;
-        }
-
-        if (!api_key) {
-            showToast('请输入 CliproxyAPI 管理密钥', 'error');
-            return;
-        }
-
-        try {
-            const response = await fetch('/admin/settings/cliproxyapi', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ base_url, api_key })
-            });
-
-            const data = await response.json();
-
-            if (response.ok && data.success) {
-                document.getElementById('cliproxyapiBaseUrl').value = data.base_url || base_url.replace(/\/+$/, '');
-                showToast(data.message || 'CliproxyAPI 配置已保存', 'success');
             } else {
                 showToast(data.error || '保存失败', 'error');
             }

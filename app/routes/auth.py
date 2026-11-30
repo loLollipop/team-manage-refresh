@@ -27,10 +27,7 @@ _login_failures_lock = Lock()
 
 
 def _client_key(request: Request) -> str:
-    """获取客户端标识用于速率限制 (优先 X-Forwarded-For)。"""
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
+    """使用 Uvicorn 按可信代理配置处理后的客户端地址进行限流。"""
     if request.client:
         return request.client.host or "unknown"
     return "unknown"

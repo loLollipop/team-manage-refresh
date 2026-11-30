@@ -274,7 +274,14 @@
 
     .team-dashboard-page {
         display: grid;
+        grid-template-columns: minmax(0, 1fr);
+        min-width: 0;
         gap: 1rem;
+    }
+
+    .team-dashboard-page .workbench-panel {
+        grid-template-columns: minmax(0, 1fr);
+        min-width: 0;
     }
 
     .team-dashboard-page .page-header,
@@ -440,55 +447,22 @@
         }
     }
 
-    .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"] {
-        background: var(--success);
-        color: #fff;
-        border-color: var(--success);
-    }
-
-    .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"]:hover {
-        background: color-mix(in srgb, var(--success) 84%, #000 16%);
-        color: #fff;
-        border-color: color-mix(in srgb, var(--success) 84%, #000 16%);
-    }
-
-    body.admin-theme .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"],
-    html.theme-warm body.admin-theme .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"] {
-        background: var(--ca-success) !important;
-        color: var(--ca-ink) !important;
-        border-color: color-mix(in srgb, var(--ca-success) 78%, var(--ca-border) 22%) !important;
-        box-shadow: var(--ca-shadow-xs) !important;
-    }
-
-    body.admin-theme .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"]:hover:not(:disabled),
-    html.theme-warm body.admin-theme .team-list-table-container .btn-toggle-warranty-seat[data-enabled="true"]:hover:not(:disabled) {
-        background: color-mix(in srgb, var(--ca-success) 82%, #fff 18%) !important;
-        color: var(--ca-ink) !important;
-        border-color: color-mix(in srgb, var(--ca-success) 88%, var(--ca-border) 12%) !important;
-    }
-
     body.admin-theme.theme-warm .team-list-table-container .btn-edit-team.btn-minimal.btn-primary,
-    body.admin-theme.theme-warm .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary {
+    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary {
         color: var(--team-warm-minimal-primary-fg);
         background: var(--team-warm-minimal-primary-bg);
         border-color: var(--team-warm-minimal-primary-border);
     }
 
     body.admin-theme.theme-warm .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:hover,
-    body.admin-theme.theme-warm .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary:hover,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:hover,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary:hover {
+    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:hover {
         color: var(--team-warm-minimal-primary-fg);
         background: var(--team-warm-minimal-primary-hover-bg);
         border-color: color-mix(in srgb, var(--team-warm-minimal-primary-border) 68%, var(--team-warm-minimal-primary-fg) 32%);
     }
 
     body.admin-theme.theme-warm .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:focus-visible,
-    body.admin-theme.theme-warm .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary:focus-visible,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:focus-visible,
-    html.theme-warm body.admin-theme .team-list-table-container .btn-push-cliproxyapi.btn-minimal.btn-primary:focus-visible {
+    html.theme-warm body.admin-theme .team-list-table-container .btn-edit-team.btn-minimal.btn-primary:focus-visible {
         box-shadow: 0 0 0 3px var(--team-warm-minimal-primary-focus);
     }
 
@@ -552,6 +526,28 @@
         .pagination-summary {
             width: 100%;
             margin-left: 0;
+        }
+
+        .workbench-toolbar-row #batchActions.batch-actions-group {
+            flex: 1 1 100%;
+            width: 100%;
+            max-width: 100%;
+            min-width: 0;
+            flex-wrap: wrap;
+            gap: 0.5rem;
+        }
+
+        .workbench-toolbar-row #batchActions .btn {
+            flex: 1 1 calc(50% - 0.25rem);
+            min-width: min(140px, 100%);
+            white-space: nowrap;
+        }
+
+        .workbench-toolbar-row #batchActions .selected-count {
+            flex: 1 0 100%;
+            order: -1;
+            margin-left: 0;
+            white-space: nowrap;
         }
     }
 
@@ -808,12 +804,6 @@
                     <button type="button" id="btnBatchEnableDeviceAuth" class="btn btn-success btn-sm">
                         <i data-lucide="shield-check" style="width: 14px; height: 14px;"></i> 批量开启验证
                     </button>
-                    <button type="button" id="btnBatchPushCliproxyapi" class="btn btn-primary btn-sm">
-                        <i data-lucide="send" style="width: 14px; height: 14px;"></i> 批量推送
-                    </button>
-                    <button type="button" id="btnBatchExportJson" class="btn btn-secondary btn-sm">
-                        <i data-lucide="download" style="width: 14px; height: 14px;"></i> 批量导出 JSON
-                    </button>
                     <button type="button" id="btnBatchDelete" class="btn btn-danger btn-sm">
                         <i data-lucide="trash-2" style="width: 14px; height: 14px;"></i> 批量删除
                     </button>
@@ -1006,17 +996,11 @@
                             <i data-lucide="refresh-cw" style="width: 16px; height: 16px;"></i>
                             <span class="btn-icon-fallback" aria-hidden="true">刷</span>
                         </button>
-                        {% if team.pool_type == 'normal' %}
-                        <button class="btn btn-sm btn-icon btn-minimal {{ 'btn-success is-toggle-on' if team.warranty_seat_enabled else 'btn-secondary is-toggle-off' }} btn-toggle-warranty-seat"
-                            data-id="{{ team.id }}"
-                            data-enabled="{{ 'true' if team.warranty_seat_enabled else 'false' }}"
-                            title="{{ '已开启质保（点击关闭）' if team.warranty_seat_enabled else '开启质保' }}"
-                            aria-label="{{ '已开启质保（点击关闭）' if team.warranty_seat_enabled else '开启质保' }}"
-                            aria-pressed="{{ 'true' if team.warranty_seat_enabled else 'false' }}">
-                            <i data-lucide="{{ 'shield-check' if team.warranty_seat_enabled else 'shield' }}" style="width: 16px; height: 16px;"></i>
-                            <span class="btn-icon-fallback" aria-hidden="true">保</span>
+                        <button type="button" class="btn btn-sm btn-icon btn-minimal btn-secondary btn-team-proxy"
+                            data-id="{{ team.id }}" title="代理配置" aria-label="代理配置">
+                            <i data-lucide="network" style="width: 16px; height: 16px;"></i>
+                            <span class="btn-icon-fallback" aria-hidden="true">代</span>
                         </button>
-                        {% endif %}
                         <button class="btn btn-sm btn-icon btn-minimal {{ 'btn-success is-toggle-on' if team.device_code_auth_enabled else 'btn-secondary is-toggle-off' }} btn-enable-device-auth"
                             data-id="{{ team.id }}"
                             data-enabled="{{ 'true' if team.device_code_auth_enabled else 'false' }}"
@@ -1025,16 +1009,6 @@
                             aria-pressed="{{ 'true' if team.device_code_auth_enabled else 'false' }}">
                             <i data-lucide="{{ 'badge-check' if team.device_code_auth_enabled else 'shield-check' }}" style="width: 16px; height: 16px;"></i>
                             <span class="btn-icon-fallback" aria-hidden="true">验</span>
-                        </button>
-                        <button class="btn btn-sm btn-icon btn-minimal btn-primary btn-push-cliproxyapi"
-                            data-id="{{ team.id }}" data-email="{{ team.email }}" title="推送到 CliproxyAPI" aria-label="推送到 CliproxyAPI">
-                            <i data-lucide="send" style="width: 16px; height: 16px;"></i>
-                            <span class="btn-icon-fallback" aria-hidden="true">推</span>
-                        </button>
-                        <button class="btn btn-sm btn-icon btn-minimal btn-secondary btn-export-team-json"
-                            data-id="{{ team.id }}" data-email="{{ team.email }}" title="导出 JSON" aria-label="导出 JSON">
-                            <i data-lucide="download" style="width: 16px; height: 16px;"></i>
-                            <span class="btn-icon-fallback" aria-hidden="true">导</span>
                         </button>
                         <button type="button" class="btn btn-sm btn-icon btn-minimal btn-danger btn-delete-team"
                             data-id="{{ team.id }}" data-email="{{ team.email }}" title="删除" aria-label="删除"
@@ -1184,6 +1158,33 @@
 {% endif %}
 
 <!-- 编辑 Team 模态框 -->
+<div id="teamProxyModal" class="modal-overlay">
+    <div class="modal">
+        <div class="modal-header">
+            <h3>Team 代理配置</h3>
+            <button type="button" class="modal-close" onclick="hideModal('teamProxyModal')">&times;</button>
+        </div>
+        <div class="modal-body">
+            <form id="teamProxyForm">
+                <input type="hidden" id="teamProxyTeamId">
+                <p id="teamProxyEmail"></p>
+                <p id="teamProxyStatus" role="status"></p>
+                <div class="form-group">
+                    <label for="teamProxyUrl">同邮箱共用的代理地址</label>
+                    <input type="password" id="teamProxyUrl" class="form-control" autocomplete="new-password"
+                        placeholder="http://host:port 或 socks5h://user:password@host:port">
+                    <p class="form-help">支持 HTTP、HTTPS、SOCKS5、SOCKS5H。已有独立配置时留空保持原值；首次配置须填写地址。密码不会回显。</p>
+                </div>
+                <p class="form-help">保存或恢复全局会同步同邮箱全部 Team，包含常规池和福利池，后来导入的同邮箱 Team 也会沿用。未设置时继承全局代理，全局关闭则直连。连接失败会报错，不会切换到其他出口。</p>
+                <div class="modal-actions" style="display: flex; flex-wrap: wrap; gap: 0.75rem;">
+                    <button type="submit" class="btn btn-primary" id="teamProxySave">保存代理配置</button>
+                    <button type="button" class="btn btn-secondary" id="teamProxyClear">恢复全局代理</button>
+                </div>
+            </form>
+        </div>
+    </div>
+</div>
+
 <div id="editTeamModal" class="modal-overlay">
     <div class="modal">
         <div class="modal-header">
@@ -1285,6 +1286,16 @@
 {% block extra_js %}
 <script>
     document.addEventListener('DOMContentLoaded', () => {
+        const teamProxyModal = document.getElementById('teamProxyModal');
+        document.body.appendChild(teamProxyModal);
+        document.querySelectorAll('.btn-team-proxy').forEach(button => {
+            button.addEventListener('click', () => openTeamProxy(button.dataset.id));
+        });
+        document.getElementById('teamProxyForm').addEventListener('submit', event => {
+            event.preventDefault();
+            saveTeamProxy(false);
+        });
+        document.getElementById('teamProxyClear').addEventListener('click', () => saveTeamProxy(true));
         const editTeamModal = document.getElementById('editTeamModal');
         if (editTeamModal && editTeamModal.parentElement !== document.body) {
             document.body.appendChild(editTeamModal);
@@ -1348,30 +1359,6 @@
             });
         });
 
-        document.querySelectorAll('.btn-toggle-warranty-seat').forEach(btn => {
-            btn.addEventListener('click', () => {
-                const id = btn.getAttribute('data-id');
-                const enabled = btn.getAttribute('data-enabled') === 'true';
-                toggleTeamWarrantySeat(id, enabled);
-            });
-        });
-
-        document.querySelectorAll('.btn-push-cliproxyapi').forEach(btn => {
-            btn.addEventListener('click', () => {
-                const id = btn.getAttribute('data-id');
-                const email = btn.getAttribute('data-email');
-                pushTeamToCliproxyapi(id, email);
-            });
-        });
-
-        document.querySelectorAll('.btn-export-team-json').forEach(btn => {
-            btn.addEventListener('click', () => {
-                const id = btn.getAttribute('data-id');
-                const email = btn.getAttribute('data-email');
-                exportTeamJson(id, email);
-            });
-        });
-
         // 绑定复选框事件（避免仅依赖内联 onchange）
         document.getElementById('selectAll')?.addEventListener('change', (e) => {
             toggleSelectAll(Boolean(e.target && e.target.checked));
@@ -1383,8 +1370,6 @@
         // 绑定批量操作按钮（避免依赖内联 onclick，兼容更严格的 CSP）
         document.getElementById('btnBatchRefresh')?.addEventListener('click', handleBatchRefresh);
         document.getElementById('btnBatchEnableDeviceAuth')?.addEventListener('click', handleBatchEnableDeviceAuth);
-        document.getElementById('btnBatchPushCliproxyapi')?.addEventListener('click', handleBatchPushCliproxyapi);
-        document.getElementById('btnBatchExportJson')?.addEventListener('click', handleBatchExportJson);
         document.getElementById('btnBatchDelete')?.addEventListener('click', handleBatchDelete);
         document.getElementById('btnBatchTransferPool')?.addEventListener('click', handleBatchTransferPool);
         document.getElementById('btnCheckPoolTeamsLive')?.addEventListener('click', handleCheckPoolTeamsLive);
@@ -1415,135 +1400,6 @@
             }
         } catch (error) {
             showToast('网络错误', 'error');
-        }
-    }
-
-    async function toggleTeamWarrantySeat(teamId, currentlyEnabled) {
-        const nextEnabled = !currentlyEnabled;
-        const actionLabel = nextEnabled ? '开启' : '关闭';
-        if (!confirm(`确定要为该 Team ${actionLabel}质保车位吗？\n\n此操作仅影响后续兑换码分流，不会影响现有成员。`)) {
-            return;
-        }
-
-        try {
-            showToast(`正在${actionLabel}质保车位...`, 'info');
-            const response = await fetch(`/admin/teams/${teamId}/warranty-seat`, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ enabled: nextEnabled })
-            });
-
-            const data = await response.json();
-            if (response.ok && data.success) {
-                showToast(data.message || `${actionLabel}成功`, 'success');
-                setTimeout(() => location.reload(), 1000);
-            } else {
-                showToast(data.error || `${actionLabel}失败`, 'error');
-            }
-        } catch (error) {
-            showToast('网络错误', 'error');
-        }
-    }
-
-
-    async function pushTeamToCliproxyapi(teamId, email = '') {
-        const targetLabel = email ? `"${email}"` : `ID=${teamId}`;
-        if (!confirm(`确定要将 Team ${targetLabel} 推送到 CliproxyAPI 吗?`)) {
-            return;
-        }
-
-        try {
-            showToast('正在推送到 CliproxyAPI...', 'info');
-            const response = await fetch(`/admin/teams/${teamId}/push-cliproxyapi`, {
-                method: 'POST'
-            });
-
-            const data = await response.json();
-
-            if (response.ok && data.success) {
-                if (data.warning) {
-                    showToast(`${data.message || '推送成功'}；${data.warning}`, 'warning', {
-                        title: data.action === 'skipped' ? '凭证仍不完整' : '已推送，但凭证不完整',
-                        duration: 8600
-                    });
-                } else if (data.action === 'skipped') {
-                    showToast(data.message || '远端认证文件已是最新', 'info', {
-                        title: '无需重复推送',
-                        duration: 5600
-                    });
-                } else {
-                    showToast(data.message || '推送成功', 'success', {
-                        title: data.action === 'updated' ? '推送已更新' : '推送成功',
-                        duration: 7200
-                    });
-                }
-            } else {
-                showToast(data.error || '推送失败', 'error');
-            }
-        } catch (error) {
-            showToast('网络错误', 'error');
-        }
-    }
-
-    function triggerDownloadFromBlob(blob, filename) {
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = filename;
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        URL.revokeObjectURL(url);
-    }
-
-    function parseDownloadFilename(contentDisposition, fallbackName) {
-        if (!contentDisposition) {
-            return fallbackName;
-        }
-
-        const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i);
-        if (utf8Match && utf8Match[1]) {
-            try {
-                return decodeURIComponent(utf8Match[1]);
-            } catch (_) {
-                return utf8Match[1];
-            }
-        }
-
-        const plainMatch = contentDisposition.match(/filename=(?:"([^"]+)"|([^;]+))/i);
-        if (plainMatch) {
-            return (plainMatch[1] || plainMatch[2] || fallbackName).trim();
-        }
-
-        return fallbackName;
-    }
-
-    async function exportTeamJson(teamId, email = '') {
-        const targetLabel = email ? `"${email}"` : `ID=${teamId}`;
-        if (!confirm(`确定要导出 Team ${targetLabel} 的 JSON 吗？`)) {
-            return;
-        }
-
-        try {
-            showToast('正在导出 JSON...', 'info');
-            const response = await fetch(`/admin/teams/${teamId}/export-json`);
-            if (!response.ok) {
-                const errorData = await response.json().catch(() => ({}));
-                throw new Error(errorData.error || '导出 JSON 失败');
-            }
-
-            const blob = await response.blob();
-            const filename = parseDownloadFilename(
-                response.headers.get('Content-Disposition'),
-                `team-${teamId}.json`
-            );
-            triggerDownloadFromBlob(blob, filename);
-            showToast('JSON 文件已导出', 'success');
-        } catch (error) {
-            console.error(error);
-            showToast(error.message || '导出 JSON 失败', 'error');
         }
     }
 
@@ -1642,6 +1498,65 @@
             showToast('网络错误', 'error');
         }
     }
+    function renderTeamProxy(data) {
+        document.getElementById('teamProxyEmail').textContent = `邮箱：${data.email}（同邮箱共 ${data.same_email_count} 个 Team）`;
+        const status = document.getElementById('teamProxyStatus');
+        status.textContent = data.has_override
+            ? `当前独立代理：${data.proxy}`
+            : (data.source === 'global' ? `继承全局代理：${data.effective_proxy}` : '继承全局配置：全局代理已关闭，当前直连');
+        document.getElementById('teamProxyClear').disabled = !data.has_override;
+    }
+
+    let teamProxyRequest = 0;
+    async function openTeamProxy(teamId) {
+        const requestId = ++teamProxyRequest;
+        document.getElementById('teamProxyUrl').value = '';
+        try {
+            const response = await fetch(`/admin/teams/${teamId}/proxy`);
+            const data = await response.json();
+            if (requestId !== teamProxyRequest) return;
+            if (!response.ok || !data.success) {
+                showToast(data.error || data.detail || '读取代理配置失败', 'error');
+                return;
+            }
+            document.getElementById('teamProxyTeamId').value = teamId;
+            renderTeamProxy(data);
+            showModal('teamProxyModal');
+        } catch (error) {
+            showToast('网络错误', 'error');
+        }
+    }
+
+    async function saveTeamProxy(clear) {
+        const teamId = document.getElementById('teamProxyTeamId').value;
+        const input = document.getElementById('teamProxyUrl');
+        const saveButton = document.getElementById('teamProxySave');
+        const clearButton = document.getElementById('teamProxyClear');
+        saveButton.disabled = true;
+        clearButton.disabled = true;
+        try {
+            const response = await fetch(`/admin/teams/${teamId}/proxy`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(clear ? { clear: true } : { proxy: input.value.trim() })
+            });
+            const data = await response.json();
+            if (response.ok && data.success) {
+                input.value = '';
+                renderTeamProxy(data);
+                showToast(data.message, 'success');
+            } else {
+                showToast(data.error || data.detail || '保存代理配置失败', 'error');
+                clearButton.disabled = false;
+            }
+        } catch (error) {
+            showToast('网络错误', 'error');
+            clearButton.disabled = false;
+        } finally {
+            saveButton.disabled = false;
+        }
+    }
+
     async function editTeam(teamId) {
         try {
             const response = await fetch(`/admin/teams/${teamId}/info`);
@@ -2000,7 +1915,7 @@
     }
 
     function setBatchActionButtonsDisabled(disabled) {
-        ['btnBatchRefresh', 'btnBatchEnableDeviceAuth', 'btnBatchPushCliproxyapi', 'btnBatchExportJson', 'btnBatchDelete', 'btnBatchTransferPool', 'btnCheckPoolTeamsLive'].forEach(id => {
+        ['btnBatchRefresh', 'btnBatchEnableDeviceAuth', 'btnBatchDelete', 'btnBatchTransferPool', 'btnCheckPoolTeamsLive'].forEach(id => {
             const button = document.getElementById(id);
             if (button) button.disabled = disabled;
         });
@@ -2097,15 +2012,12 @@
             const result = await response.json();
 
             if (response.ok && result.success) {
-                const toastConfig = typeof options.onSuccessToast === 'function'
-                    ? (options.onSuccessToast(result) || {})
-                    : {};
                 showToast(
-                    toastConfig.message || result.message || `${actionName}成功`,
-                    toastConfig.type || options.successType || 'success',
+                    result.message || `${actionName}成功`,
+                    options.successType || 'success',
                     {
-                        title: toastConfig.title || options.successTitle || `${actionName}成功`,
-                        duration: toastConfig.duration || options.successDuration
+                        title: options.successTitle || `${actionName}成功`,
+                        duration: options.successDuration
                     }
                 );
                 setTimeout(() => location.reload(), 1500);
@@ -2311,85 +2223,6 @@
 
     function handleBatchEnableDeviceAuth() {
         handleBatchAction('/admin/teams/batch-enable-device-auth', '批量开启验证');
-    }
-
-    function handleBatchPushCliproxyapi() {
-        handleBatchAction('/admin/teams/batch-push-cliproxyapi', '批量推送到 CliproxyAPI', {
-            onSuccessToast(result) {
-                if (result.warning_count > 0) {
-                    return {
-                        message: result.message,
-                        type: 'warning',
-                        title: '批量推送已完成，但部分凭证不完整',
-                        duration: 8600
-                    };
-                }
-
-                return {
-                    message: result.message,
-                    type: 'success',
-                    title: '批量推送完成',
-                    duration: 7600
-                };
-            }
-        });
-    }
-
-    async function handleBatchExportJson() {
-        const selectedIds = getSelectedTeamIds();
-
-        if (selectedIds.length === 0) {
-            showToast('请选择要导出的 Team', 'warning');
-            return;
-        }
-
-        if (!confirm(`确定要批量导出选中的 ${selectedIds.length} 个 Team JSON 吗？`)) {
-            return;
-        }
-
-        try {
-            showToast(`正在批量导出 ${selectedIds.length} 个 Team 的 JSON...`, 'info');
-            setBatchActionButtonsDisabled(true);
-
-            const response = await fetch('/admin/teams/batch-export-json', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json'
-                },
-                body: JSON.stringify({ ids: selectedIds })
-            });
-
-            if (!response.ok) {
-                const errorData = await response.json().catch(() => ({}));
-                throw new Error(errorData.error || '批量导出 JSON 失败');
-            }
-
-            const blob = await response.blob();
-            const filename = parseDownloadFilename(
-                response.headers.get('Content-Disposition'),
-                `teams-json-export-${Date.now()}.zip`
-            );
-            const exportedCount = parseInt(response.headers.get('X-Exported-Count') || `${selectedIds.length}`, 10) || selectedIds.length;
-            const failedCount = parseInt(response.headers.get('X-Failed-Count') || '0', 10) || 0;
-            const warningCount = parseInt(response.headers.get('X-Warning-Count') || '0', 10) || 0;
-
-            triggerDownloadFromBlob(blob, filename);
-
-            let message = `批量导出完成：成功 ${exportedCount}`;
-            if (failedCount > 0) {
-                message += `，失败 ${failedCount}`;
-            }
-            if (warningCount > 0) {
-                message += `，其中 ${warningCount} 个 Team 缺少部分凭证字段`;
-            }
-
-            showToast(message, failedCount > 0 || warningCount > 0 ? 'warning' : 'success');
-        } catch (error) {
-            console.error(error);
-            showToast(error.message || '批量导出 JSON 失败', 'error');
-        } finally {
-            setBatchActionButtonsDisabled(false);
-        }
     }
 
     function handleBatchTransferPool() {
