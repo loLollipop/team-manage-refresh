@@ -8,6 +8,7 @@ from app.database import init_db, close_db, AsyncSessionLocal
 from app.models import Setting
 from app.config import settings
 from app.services.auth import auth_service
+from app.utils.security import validate_new_password
 
 
 async def create_default_settings():
@@ -17,7 +18,7 @@ async def create_default_settings():
         result = await session.execute(select(Setting.key))
         existing_keys = set(result.scalars())
 
-        if "initialized" in existing_keys:
+        if "initialized" in existing_keys and "admin_password_hash" in existing_keys:
             print("数据库已经初始化,跳过默认数据插入")
             return
 
@@ -101,6 +102,9 @@ async def create_default_settings():
         ]
 
         if "admin_password_hash" not in existing_keys:
+            # 必须在写入任何初始设置之前确认首个管理员密码可用，避免留下一个
+            # 看似已初始化、实际无法安全登录的数据库。
+            validate_new_password(settings.admin_password)
             default_settings.append(Setting(
                 key="admin_password_hash",
                 value=auth_service.hash_password(settings.admin_password),
@@ -109,7 +113,10 @@ async def create_default_settings():
 
         session.add_all(setting for setting in default_settings if setting.key not in existing_keys)
         await session.commit()
-        print("默认设置已创建")
+        if "initialized" in existing_keys:
+            print("数据库已存在，已补齐缺失默认设置")
+        else:
+            print("默认设置已创建")
 
 
 async def main():

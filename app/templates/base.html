@@ -38,6 +38,7 @@
     <link rel="stylesheet" href="/static/css/style.css?v=20261130-auth-mobile">
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
+    <script src="/static/js/common.js?v=20261201-shared"></script>
     {% block extra_css %}{% endblock %}
 </head>
 
@@ -289,16 +290,6 @@
             if (status >= 500) return '服务异常，请稍后重试';
             if (status === 404) return '记录不存在或已被处理';
             return null;
-        }
-
-        function escapeHtml(text) {
-            if (text === null || text === undefined) return '';
-            return String(text)
-                .replace(/&/g, '&amp;')
-                .replace(/</g, '&lt;')
-                .replace(/>/g, '&gt;')
-                .replace(/"/g, '&quot;')
-                .replace(/'/g, '&#39;');
         }
 
         function formatRenewalDateTime(value) {
@@ -900,7 +891,7 @@ eyJ..."></textarea>
     <div id="toast" class="toast"></div>
 
     <script>window.SYSTEM_UI_THEME = {{ ui_theme|default("ocean")|tojson }};</script>
-    <script src="/static/js/main.js?v=20260429-ui-style-toggle"></script>
+    <script src="/static/js/main.js?v=20261201-shared"></script>
     <script>
         lucide.createIcons();
     </script>

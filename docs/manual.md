@@ -54,7 +54,9 @@ DATABASE_URL="sqlite+aiosqlite:///./team_manage.db"
 SECRET_KEY="your-secret-key-here-change-in-production"
 SESSION_SECRET_KEY=""
 ENCRYPTION_KEY=""
-ADMIN_PASSWORD="admin123"
+ADMIN_PASSWORD=""
+# HTTPS 部署设为 True；本地 HTTP 调试保持 False
+SESSION_COOKIE_SECURE=False
 
 LOG_LEVEL="INFO"
 DATABASE_ECHO=False
@@ -67,6 +69,8 @@ TIMEZONE=Asia/Shanghai
 ```
 
 新部署建议分别配置随机的 `SESSION_SECRET_KEY` 与 `ENCRYPTION_KEY`；留空时使用原有 `SECRET_KEY`。已有数据且此前只用 `SECRET_KEY` 时，`ENCRYPTION_KEY` 应沿用原值，避免历史 Token 无法解密。
+
+生产启动会拒绝默认、示例或不足 32 字符的 Session 密钥。用 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成随机值，分别填写会话与加密密钥。首次初始化必须显式填写至少 12 字符的独立管理员密码；不要直接使用上面的空配置。仅本地开发可设置 `DEBUG=True` 使用调试密钥。
 
 ### 5. 初始化数据库
 
@@ -95,9 +99,9 @@ python -m app.main
 
 默认登录方式：
 - 登录页只需要输入管理员密码
-- 默认密码：`admin123`
+- 首次密码：初始化时填写的 `ADMIN_PASSWORD`，不再提供默认密码
 
-> 首次登录后请立即修改密码。
+> 旧数据库若仍使用 `admin123`，先在项目目录运行 `python reset_admin_password.py`，按本机提示两次输入新密码后再启动。工具会撤销已有登录会话，不修改账号 Token 加密密钥。正常的已有密码不会因环境变量变化而被覆盖。
 
 ## Docker 部署补充
 
@@ -262,6 +266,8 @@ Zeabur 部署时也建议显式配置为同一路径，并将 `/app/data` 挂载
 - SOCKS5：`socks5://proxy.example.com:1080`
 - SOCKS5H：`socks5h://proxy.example.com:1080`
 
+上游 HTTPS 请求默认校验证书。使用自行签发证书的代理时，将受信 CA 的 PEM 文件挂载到容器，并设置 `UPSTREAM_CA_FILE=/app/certs/trusted-ca.pem`；未配置时使用默认信任库。证书错误会返回连接失败，不会自动关闭校验。
+
 ### 同邮箱 Team 代理
 
 在常规池或福利池的任意 Team 操作区点击“代理配置”，弹窗显示邮箱及同邮箱 Team 数量。填写并保存后，常规池与福利池中同邮箱的全部 Team 同步使用该代理；后来导入的同邮箱 Team 也会沿用，其他邮箱不受影响。邮箱比较与指纹一致，忽略首尾空白及大小写，原邮箱显示不变。支持上述四种代理协议；同步、兑换邀请、成员管理、设备验证、RT/ST 刷新及编辑补齐 Token 均使用该配置。首次导入和 OAuth 没有 Team 上下文，继续使用全局代理。
@@ -274,7 +280,7 @@ Zeabur 部署时也建议显式配置为同一路径，并将 `/app/data` 挂载
 
 ### 反向代理与登录限流
 
-登录限流使用 `request.client.host`。Uvicorn 仅在请求来自可信代理时解析 `X-Forwarded-For`；应用不会自行信任这个头，因此直接请求更换该头无法绕过限流。
+登录、API Key、兑换和公开质保接口使用共享数据库限流，计数在进程重启后保留。来源取自 `request.client.host`，IPv6 按 `/64` 聚合。Uvicorn 仅在请求来自可信代理时解析 `X-Forwarded-For`；应用不会自行信任这个头，因此直接请求更换该头无法绕过限流。阈值、升级要求和边界见[防爆破说明](bruteforce-protection-2026-12-01.md)。
 
 Docker Compose 可在 `.env` 中指定代理连接到应用时使用的来源 IP 或网段：
 
@@ -346,6 +352,12 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8008 --proxy-headers --forw
 
 配置与种子以原子 JSON 存于 `settings` 表的 `browser_fingerprint_config` 项中，无需修改旧 Team 数据。部署需安装 `requirements.txt` 固定的 `curl-cffi==0.17.0`，它与本轮实际 TLS 验证一致；升级该库时需重新验证扩展列表。保留数据库即可在重启后复用原分配，删除配置或重建数据库会失去随机种子。
 
+浏览器预设仅影响 HTTP/TLS 请求特征，不会运行浏览器页面或 JavaScript；随机模式也不代表完整设备指纹，无法保证账号不会受到上游限制。本轮保留现有预设、随机种子与分配算法，修正了请求头与预设冲突、刷新分支不一致等问题。
+
+同邮箱的远端请求在当前进程内串行执行，遇到 `429` 或带 `Retry-After` 的 `503` 按上游要求冷却；无有效等待时间时默认 60 秒。验证页/HTML 响应至少暂停 30 分钟（上游要求更长则以其为准）并提示人工检查；重定向停止跟随并暂停 5 分钟。网络故障或无效 JSON 不会被当作成功，重试耗尽后暂停 60 秒。冷却期间 Token 刷新和业务请求共用限制，清理 HTTP Session 不解除冷却。冷却仅保存在内存中，重启会丢失，多进程/多实例之间不共享；当前应按单进程、单实例运行，不应通过重启或切换出口反复重试。
+
+临时故障不累计账号失效次数。明确拒绝的邀请会释放本次预留席位，保留未使用的兑换码；超时、服务端错误或响应损坏导致邀请结果不明时，仍保留待核对占位，避免重复发出。遇到验证页请在正常浏览器检查账号状态，系统不会尝试绕过验证。更新代码并重启应用后生效，无需修改数据库结构或重新分配指纹。
+
 ## 用户操作流程
 
 ### 1. 访问兑换页面
@@ -365,7 +377,7 @@ python -m uvicorn app.main:app --host 0.0.0.0 --port 8008 --proxy-headers --forw
 
 ### 5. 质保查询
 - 在兑换页切换到“质保查询”
-- 输入兑换码或邮箱查询质保状态
+- 同时输入原兑换邮箱和兑换码查询，仅显示匹配的记录
 - 若符合条件，可按系统指引进行重兑
 
 ## 兼容性说明

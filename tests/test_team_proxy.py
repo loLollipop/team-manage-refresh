@@ -57,7 +57,8 @@ class FakeCurlSession:
             return self.responses.pop(0)
         return httpx.Response(200, json={
             "items": [], "total": 0, "accounts": {}, "access_token": "new-at",
-            "accessToken": "new-at", "refresh_token": "new-rt", "account_invites": [],
+            "accessToken": "new-at", "refresh_token": "new-rt",
+            "account_invites": [{"email_address": "member@example.com"}],
         })
 
     async def get(self, url, **kwargs):

@@ -177,6 +177,7 @@
 - 公告通知、主题切换、日志级别和代理配置
 - 每个已导入 Team 都有代理配置入口，保存或恢复全局会同步同邮箱全部 Team（含两池与后续导入）；未设置时继承全局，指纹继续按邮箱复用。
 - 指纹配置：固定浏览器预设，或按账号随机生成 TLS 指纹并在请求、Token 刷新和重启后复用；未配置时沿用 chrome110，继续使用已有全局代理。操作说明见[部署手册](docs/manual.md#指纹配置)。
+- 账号请求保护：统一请求头与刷新流程，按账号串行并遵守上游限流，验证页暂停并提示人工检查；临时故障保留账号状态，邀请结果不明时保留待核对占位。冷却和刷新合并仅在单进程内有效，见[上游维护保护说明](docs/upstream-protection-2026-12-01.md)。
 
 ### 自动化与集成
 - Token 预刷新任务
@@ -250,12 +251,12 @@ docker compose up -d --build
 
 ```env
 APP_PORT=8008
-SESSION_SECRET_KEY=change-me-session-secret
-ENCRYPTION_KEY=change-me-encryption-secret
-ADMIN_PASSWORD=admin123
+SESSION_SECRET_KEY=
+ENCRYPTION_KEY=
+ADMIN_PASSWORD=
 ```
 
-> 首次登录后请立即修改管理员密码。`SESSION_SECRET_KEY` 与 `ENCRYPTION_KEY` 建议分开配置；若只提供老版本的 `SECRET_KEY`，系统会做一次回退以兼容已有部署。
+> 启动前填写随机密钥和至少 12 位的管理员密码。生产环境要求 Session 密钥至少 32 字符且不能是示例值；可运行 `python -c "import secrets; print(secrets.token_urlsafe(48))"` 生成。`SESSION_SECRET_KEY` 与 `ENCRYPTION_KEY` 分别生成；旧数据使用的加密密钥必须保留，不能随意轮换。已有数据库密码不会被环境变量覆盖，旧默认密码需用本地 `python reset_admin_password.py` 重置。详见[防爆破加固及升级说明](docs/bruteforce-protection-2026-12-01.md)。
 
 `.env` 可同时包含应用配置和部署变量，例如 `IMAGE`、平台端口 `PORT` 与 Uvicorn 的 `FORWARDED_ALLOW_IPS`；应用会忽略非自身配置项，已声明的配置仍会校验类型。Docker Compose 会将 `APP_PORT` 同时用于宿主机映射和容器监听端口；例如设为 `9008` 后，通过 `http://localhost:9008/` 访问。
 
@@ -280,9 +281,10 @@ Docker Compose 使用反向代理时，将 `.env` 中的 `FORWARDED_ALLOW_IPS` �
 
 ```env
 DATABASE_URL=sqlite+aiosqlite:////app/data/team_manage.db
-SESSION_SECRET_KEY=replace-with-a-random-secret
-ENCRYPTION_KEY=replace-with-another-random-secret
-ADMIN_PASSWORD=replace-with-a-strong-password
+SESSION_SECRET_KEY=填写生成的随机密钥
+ENCRYPTION_KEY=填写另行生成的随机密钥
+ADMIN_PASSWORD=填写至少12位的独立密码
+SESSION_COOKIE_SECURE=True
 DEBUG=False
 ```
 

@@ -151,18 +151,27 @@
 
                         <form id="warrantyForm" class="warranty-query-form">
                             <div class="warranty-query-row">
-                                <div class="form-group warranty-query-field">
-                                    <label for="warrantyInput">兑换码或邮箱</label>
-                                    <div class="field-wrap">
-                                        <i data-lucide="search" class="field-icon"></i>
-                                        <input type="text" id="warrantyInput" name="warrantyInput" placeholder="请输入原兑换码或邮箱进行查询" class="form-input" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="warrantyHint">
+                                <div class="warranty-query-field" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">
+                                    <div class="form-group warranty-query-field">
+                                        <label for="warrantyEmail">原兑换邮箱</label>
+                                        <div class="field-wrap">
+                                            <i data-lucide="mail" class="field-icon"></i>
+                                            <input type="email" id="warrantyEmail" name="warrantyEmail" placeholder="请输入兑换时使用的邮箱" class="form-input" autocomplete="email" autocapitalize="off" spellcheck="false" aria-describedby="warrantyHint" required>
+                                        </div>
+                                    </div>
+                                    <div class="form-group warranty-query-field">
+                                        <label for="warrantyCode">原兑换码</label>
+                                        <div class="field-wrap">
+                                            <i data-lucide="key-round" class="field-icon"></i>
+                                            <input type="text" id="warrantyCode" name="warrantyCode" placeholder="请输入原兑换码" class="form-input" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="warrantyHint" required>
+                                        </div>
                                     </div>
                                 </div>
                                 <button type="submit" class="btn btn-secondary warranty-query-btn" id="checkWarrantyBtn">
                                     <i data-lucide="search-check"></i> 查询质保状态
                                 </button>
                             </div>
-                            <p id="warrantyHint" class="field-hint warranty-query-hint">推荐用邮箱查询，可同时看兑换记录与质保状态。</p>
+                            <p id="warrantyHint" class="field-hint warranty-query-hint">为保护兑换记录隐私，邮箱与兑换码必须同时匹配。</p>
                         </form>
 
                         <div id="warrantyResultContainer" class="warranty-result-container" hidden>
@@ -269,7 +278,8 @@
         };
     </script>
 
-    <script src="/static/js/redeem.js?v=20260426-renewal-tab-2"></script>
+    <script src="/static/js/common.js?v=20261201-shared"></script>
+    <script src="/static/js/redeem.js?v=20261201-shared"></script>
     <script>
         if (window.lucide) lucide.createIcons();
     </script>

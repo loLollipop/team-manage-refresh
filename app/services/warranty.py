@@ -546,20 +546,25 @@ class WarrantyService:
             banned_teams, can_reuse, original_code, error
         """
         try:
-            if not email and not code:
+            if email is None or code is None:
                 return {
                     "success": False,
-                    "error": "必须提供邮箱或兑换码"
+                    "error": "必须同时提供邮箱和兑换码"
                 }
 
             # 入口归一化 email，限流和查询都按归一化后的值。
-            if email:
-                email = self.team_service._normalize_member_email(email) or email
+            email = self.team_service._normalize_member_email(email)
+            code = str(code).strip()
+            if not email or not code:
+                return {
+                    "success": False,
+                    "error": "必须同时提供邮箱和兑换码",
+                }
 
             # 0. 频率限制 (每个邮箱或每个码 30 秒只能查一次)
             now = datetime.now()
             _prune_query_rate_limit(now)
-            limit_key = ("email", email) if email else ("code", code)
+            limit_key = ("email_code", email, code)
             last_time = _query_rate_limit.get(limit_key)
             if last_time and (now - last_time).total_seconds() < _QUERY_RATE_LIMIT_WINDOW_SECONDS:
                 wait_time = int(_QUERY_RATE_LIMIT_WINDOW_SECONDS - (now - last_time).total_seconds())
@@ -580,26 +585,31 @@ class WarrantyService:
             # 1. 查找兑换记录和相关联的 Team, Code
             records_data = []
 
-            if code:
-                # 通过兑换码查找所有关联记录
+            if code and email:
+                # 匿名查询必须同时证明“知道兑换码”和“知道原兑换邮箱”。联合过滤
+                # 防止仅凭枚举邮箱或兑换码读取其他用户的完整兑换历史。
                 stmt = (
                     select(RedemptionRecord, RedemptionCode, Team)
                     .options(selectinload(RedemptionRecord.redemption_code), selectinload(RedemptionRecord.team))
                     .join(RedemptionCode, RedemptionRecord.code == RedemptionCode.code)
                     .join(Team, RedemptionRecord.team_id == Team.id)
-                    .where(RedemptionCode.code == code)
+                    .where(
+                        RedemptionCode.code == code,
+                        func.lower(RedemptionRecord.email) == email,
+                    )
                     .order_by(RedemptionRecord.redeemed_at.desc())
                 )
                 result = await db_session.execute(stmt)
                 records_data = result.all()
 
-                # 如果没有记录，可能是码还没被使用或不存在
+                # 错误邮箱必须得到与不存在记录一致的响应，不能暴露码的状态、
+                # 质保属性或真实持有人。只有完全没有历史记录的未用码才展示码本身。
                 if not records_data:
-                    stmt = select(RedemptionCode).where(RedemptionCode.code == code)
-                    result = await db_session.execute(stmt)
-                    redemption_code_obj = result.scalar_one_or_none()
-                    
-                    if not redemption_code_obj:
+                    any_record_stmt = select(RedemptionRecord.id).where(
+                        RedemptionRecord.code == code
+                    ).limit(1)
+                    any_record = (await db_session.execute(any_record_stmt)).scalar_one_or_none()
+                    if any_record is not None:
                         return {
                             "success": True,
                             "has_warranty": False,
@@ -609,7 +619,33 @@ class WarrantyService:
                             "can_reuse": False,
                             "original_code": None,
                             "records": [],
-                            "message": "兑换码不存在"
+                            "message": "未找到兑换记录",
+                        }
+
+                    stmt = select(RedemptionCode).where(RedemptionCode.code == code)
+                    result = await db_session.execute(stmt)
+                    redemption_code_obj = result.scalar_one_or_none()
+                    # 无兑换记录时，只能展示明确从未使用过的码。历史迁移或异常
+                    # 数据可能留下状态/归属字段而没有 RedemptionRecord；这些码不能
+                    # 因查询邮箱不匹配而泄露状态、质保信息或原兑换码。
+                    is_pristine_unused_code = (
+                        redemption_code_obj is not None
+                        and redemption_code_obj.status == "unused"
+                        and redemption_code_obj.used_by_email is None
+                        and redemption_code_obj.used_team_id is None
+                        and redemption_code_obj.used_at is None
+                    )
+                    if not is_pristine_unused_code:
+                        return {
+                            "success": True,
+                            "has_warranty": False,
+                            "warranty_valid": False,
+                            "warranty_expires_at": None,
+                            "banned_teams": [],
+                            "can_reuse": False,
+                            "original_code": None,
+                            "records": [],
+                            "message": "未找到兑换记录",
                         }
 
                     expiry_date = await self._resolve_warranty_expiry_date(
@@ -643,29 +679,6 @@ class WarrantyService:
                         "message": "兑换码尚未被使用"
                     }
 
-            elif email:
-                # 通过邮箱查找所有兑换记录（容忍历史数据里残留的大小写差异）
-                stmt = (
-                    select(RedemptionRecord, RedemptionCode, Team)
-                    .options(selectinload(RedemptionRecord.redemption_code), selectinload(RedemptionRecord.team))
-                    .join(RedemptionCode, RedemptionRecord.code == RedemptionCode.code)
-                    .join(Team, RedemptionRecord.team_id == Team.id)
-                    .where(func.lower(RedemptionRecord.email) == email)
-                    .order_by(RedemptionRecord.redeemed_at.desc())
-                )
-                result = await db_session.execute(stmt)
-                all_records = result.all()
-
-                # 只保留每个兑换码的最近一条记录
-                seen_codes = set()
-                records_data = []
-                for row in all_records:
-                    # row format: (RedemptionRecord, RedemptionCode, Team)
-                    record_obj = row[0]
-                    if record_obj.code not in seen_codes:
-                        seen_codes.add(record_obj.code)
-                        records_data.append(row)
-
             if not records_data:
                 return {
                     "success": True,
@@ -688,6 +701,7 @@ class WarrantyService:
             primary_code = None
             can_reuse = False
             suspected_inconsistent_count = 0
+            confirmed_removed_count = 0
 
             for record, code_obj, team in records_data:
                 # 1.1 实时一致性校验 (自愈逻辑)
@@ -695,9 +709,16 @@ class WarrantyService:
                 if team.status != "banned" and team.status != "expired":
                     logger.info(f"质保查询: 正在实时测试 Team {team.id} ({team.team_name}) 的状态")
                     sync_res = await self.team_service.sync_team_info(team.id, db_session)
-                    member_emails = [m.lower() for m in sync_res.get("member_emails", [])]
+                    member_emails = {
+                        self.team_service._normalize_member_email(item)
+                        for item in sync_res.get("member_emails", [])
+                    }
+                    member_emails.discard("")
                     
-                    if record.email.lower() not in member_emails:
+                    if (
+                        not sync_res.get("success")
+                        or self.team_service._normalize_member_email(record.email) not in member_emails
+                    ):
                         expiry_date = await self._resolve_warranty_expiry_date(
                             db_session,
                             code_obj,
@@ -711,11 +732,32 @@ class WarrantyService:
                                 primary_warranty_valid = is_valid
                                 primary_expiry = expiry_date
                                 primary_code = code_obj.code
-                        logger.warning(
-                            f"质保查询发现疑似孤儿记录 (Email: {record.email}, Team: {team.id})，"
-                            "为避免误删售后证据，本次仅标记异常，不执行自动清理。"
-                        )
-                        suspected_inconsistent_count += 1
+                        removed_mapping = None
+                        if sync_res.get("success"):
+                            mapping_stmt = select(TeamEmailMapping).where(
+                                TeamEmailMapping.team_id == team.id,
+                                TeamEmailMapping.email == self.team_service._normalize_member_email(record.email),
+                                TeamEmailMapping.status == "removed",
+                            )
+                            removed_mapping = (
+                                await db_session.execute(mapping_stmt)
+                            ).scalar_one_or_none()
+
+                        if removed_mapping:
+                            confirmed_removed_count += 1
+                            displayed_team_status = "removed"
+                            logger.info(
+                                "质保查询确认成员已移除 (Email: %s, Team: %s)，保留历史记录用于售后",
+                                record.email,
+                                team.id,
+                            )
+                        else:
+                            suspected_inconsistent_count += 1
+                            displayed_team_status = "suspected_inconsistent"
+                            logger.warning(
+                                f"质保查询发现疑似孤儿记录 (Email: {record.email}, Team: {team.id})，"
+                                "为避免误删售后证据，本次仅标记异常，不执行自动清理。"
+                            )
                         remaining_days = self._remaining_warranty_days(expiry_date)
                         final_records.append({
                             "code": code_obj.code,
@@ -726,7 +768,7 @@ class WarrantyService:
                             "used_at": record.redeemed_at.isoformat() if record.redeemed_at else None,
                             "team_id": team.id,
                             "team_name": team.team_name,
-                            "team_status": "suspected_inconsistent",
+                            "team_status": displayed_team_status,
                             "team_expires_at": team.expires_at.isoformat() if team.expires_at else None,
                             "email": record.email,
                             "device_code_auth_enabled": team.device_code_auth_enabled,
@@ -796,7 +838,11 @@ class WarrantyService:
                 })
 
             # 3. 判断是否可以重复使用 (只要有有效的质保码且有被封的 Team)
-            if has_any_warranty and primary_warranty_valid and len(banned_teams_info) > 0:
+            if (
+                has_any_warranty
+                and primary_warranty_valid
+                and (len(banned_teams_info) > 0 or confirmed_removed_count > 0)
+            ):
                 # 进一步验证 (使用现有的 validate_warranty_reuse 逻辑)
                 # 这里为了简单直接复用逻辑判断
                 can_reuse = True
@@ -1117,8 +1163,36 @@ class WarrantyService:
         self,
         db_session: AsyncSession,
         limit: Optional[int] = None,
+        enforce_enabled: bool = False,
     ) -> Dict[str, Any]:
-        """扫描并执行整轮兑换码过期自动踢人任务（涵盖质保码与无质保码）。"""
+        """扫描并执行整轮兑换码过期自动踢人任务（涵盖质保码与无质保码）。
+
+        ``enforce_enabled`` 仅供定时入口使用；手工扫描/踢人调用保持原有可用性。
+        """
+        async def is_enabled() -> bool:
+            enabled = await settings_service.get_setting(
+                db_session,
+                "warranty_auto_kick_enabled",
+                "false",
+                use_cache=False,
+            )
+            return str(enabled).strip().lower() in ("1", "true", "yes", "on")
+
+        if enforce_enabled and not await is_enabled():
+            return {
+                "success": True,
+                "enabled": False,
+                "scanned": 0,
+                "expired_candidates": 0,
+                "processed": 0,
+                "destroyed": 0,
+                "skipped": 0,
+                "failed": 0,
+                "dismissed_renewal_requests": 0,
+                "error": None,
+                "results": [],
+            }
+
         scan_result = await self.scan_expired_warranty_codes(db_session, limit=limit)
         if not scan_result.get("success"):
             return {
@@ -1139,8 +1213,12 @@ class WarrantyService:
         skipped = 0
         failed = 0
         dismissed_renewal_requests = 0
+        stopped_by_disabled = False
 
         for candidate in candidates:
+            if enforce_enabled and not await is_enabled():
+                stopped_by_disabled = True
+                break
             item_result = await self.kick_and_destroy_expired_warranty_code(db_session, candidate.get("code", ""))
             results.append(item_result)
             category = item_result.get("category")
@@ -1161,6 +1239,8 @@ class WarrantyService:
             "skipped": skipped,
             "failed": failed,
             "dismissed_renewal_requests": dismissed_renewal_requests,
+            "enabled": not stopped_by_disabled,
+            "stopped_by_disabled": stopped_by_disabled,
             "error": None if failed == 0 else "部分过期兑换码处理失败",
             "results": results,
         }
@@ -1846,7 +1926,8 @@ class WarrantyService:
             result = await db_session.execute(stmt)
             all_records_for_code = result.scalars().all()
             had_matching_history = any(_record_email_matches(r) for r in all_records_for_code)
-            cleaned_orphan_for_email = False
+            confirmed_removed_for_email = False
+            confirmed_removed_records: set[tuple[int, str]] = set()
             
             for record in all_records_for_code:
                 stmt = select(Team).where(Team.id == record.team_id)
@@ -1857,22 +1938,52 @@ class WarrantyService:
                     is_expired = team.expires_at and team.expires_at < get_now()
                     if team.status in ["active", "full"] and not is_expired:
                         # --- 自愈逻辑：验证是否真的在 Team 中 ---
-                        # 针对“虚假成功”导致的拉人记录残留进行清理
+                        # 单次远端缺失不能证明成员已被移除；sync_team_info 本身也可能
+                        # 失败。历史兑换记录是售后归属证据，绝不能在这里删除。
                         logger.info(f"验证质保重复使用: 发现活跃 record，正在同步 Team {team.id} 以校验成员是否存在")
                         sync_res = await self.team_service.sync_team_info(team.id, db_session)
-                        member_emails = [m.lower() for m in sync_res.get("member_emails", [])]
-                        
-                        if record.email.lower() not in member_emails:
-                            logger.warning(f"自愈逻辑: 发现孤儿记录 (Email: {record.email}, Team: {team.id}), 但同步结果中不包含该成员。正在清理记录。")
-                            # 删除该孤儿记录
+                        if not sync_res.get("success"):
+                            return {
+                                "success": True,
+                                "can_reuse": False,
+                                "reason": "暂时无法核验原 Team 成员状态，请稍后重试或联系管理员",
+                                "error": None,
+                            }
+
+                        member_emails = {
+                            self.team_service._normalize_member_email(item)
+                            for item in sync_res.get("member_emails", [])
+                        }
+                        member_emails.discard("")
+
+                        if self.team_service._normalize_member_email(record.email) not in member_emails:
+                            mapping_stmt = select(TeamEmailMapping).where(
+                                TeamEmailMapping.team_id == team.id,
+                                TeamEmailMapping.email == self.team_service._normalize_member_email(record.email),
+                                TeamEmailMapping.status == "removed",
+                            )
+                            mapping = (await db_session.execute(mapping_stmt)).scalar_one_or_none()
+                            if not mapping:
+                                logger.warning(
+                                    "质保重复使用核验保守拒绝: Email %s 在 Team %s 的单次同步中缺失，"
+                                    "但尚无可靠 removed 映射",
+                                    record.email,
+                                    team.id,
+                                )
+                                return {
+                                    "success": True,
+                                    "can_reuse": False,
+                                    "reason": "尚无法确认您已离开原 Team，请稍后重试或联系管理员",
+                                    "error": None,
+                                }
+
                             if _record_email_matches(record):
-                                cleaned_orphan_for_email = True
-                            await db_session.delete(record)
-                            if not db_session.in_transaction():
-                                await db_session.commit()
-                            else:
-                                await db_session.flush()
-                            continue # 继续检查下一个记录或结束循环
+                                confirmed_removed_for_email = True
+                            confirmed_removed_records.add((
+                                record.team_id,
+                                self.team_service._normalize_member_email(record.email),
+                            ))
+                            continue
 
                         # 如果是同一个邮箱且确实在 Team 中，提示已在有效 Team 中
                         if _record_email_matches(record):
@@ -1891,22 +2002,11 @@ class WarrantyService:
                                 "error": None
                             }
 
-            # 5. 刷新记录列表，避免继续使用已删除的孤儿记录快照
-            stmt = select(RedemptionRecord).where(RedemptionRecord.code == code)
-            result = await db_session.execute(stmt)
-            all_records_for_code = result.scalars().all()
-
-            # 6. 查找当前用户使用该兑换码的记录 (用于后续逻辑判断)
+            # 5. 查找当前用户使用该兑换码的历史记录。记录始终保留，作为邮箱
+            # 归属和真实被踢后售后的依据。
             records = [r for r in all_records_for_code if _record_email_matches(r)]
             
             if not records:
-                if cleaned_orphan_for_email or had_matching_history:
-                    return {
-                        "success": True,
-                        "can_reuse": True,
-                        "reason": "检测到历史记录同步异常，已自动修复，可重新兑换",
-                        "error": None
-                    }
                 return {
                     "success": True,
                     "can_reuse": False,
@@ -1914,9 +2014,14 @@ class WarrantyService:
                     "error": None
                 }
 
-            # 7. 检查用户当前是否已在有效的 Team 中
+            # 6. 检查用户当前是否已在有效的 Team 中
             # 逻辑：如果最近一次加入的 Team 仍然有效（active/full 且未过期），则不允许重复使用
             for record in records:
+                if (
+                    record.team_id,
+                    self.team_service._normalize_member_email(record.email),
+                ) in confirmed_removed_records:
+                    continue
                 stmt = select(Team).where(Team.id == record.team_id)
                 result = await db_session.execute(stmt)
                 team = result.scalar_one_or_none()
@@ -1931,6 +2036,16 @@ class WarrantyService:
                             "reason": f"您已在有效 Team 中 ({team.team_name or team.id})，不可重复兑换",
                             "error": None
                         }
+
+            # 7. 可靠的 removed 映射由显式移除或连续同步阈值产生，可证明原邮箱
+            # 已下车；允许售后重兑，但不删除历史兑换记录。
+            if confirmed_removed_for_email and had_matching_history:
+                return {
+                    "success": True,
+                    "can_reuse": True,
+                    "reason": "已确认您离开原 Team，可使用质保重复兑换",
+                    "error": None,
+                }
 
             # 8. 检查是否有过被封的记录
             has_banned_team = False

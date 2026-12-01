@@ -179,7 +179,7 @@ class CpaRetirementTests(unittest.IsolatedAsyncioTestCase):
         response = await self.client.post("/admin/settings/webhook", json={
             "webhook_url": "https://webhook.example.invalid",
             "low_stock_threshold": 7,
-            "api_key": "test-webhook-key",
+            "api_key": "test-admin-integration-key-1234567890",
         })
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["success"])
