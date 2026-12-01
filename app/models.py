@@ -2,7 +2,7 @@
 数据库模型定义
 定义所有数据库表的 SQLAlchemy 模型
 """
-from sqlalchemy import Column, Integer, String, Text, Boolean, DateTime, ForeignKey, Index
+from sqlalchemy import Column, Float, Integer, String, Text, Boolean, DateTime, ForeignKey, Index
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.database import Base
@@ -152,6 +152,23 @@ class RedemptionRecord(Base):
     )
 
 
+class RedemptionAttempt(Base):
+    """邀请前持久化的占位；结果未知时保留到核对完成，不能按超时释放。"""
+    __tablename__ = "redemption_attempts"
+
+    id = Column(String(32), primary_key=True)
+    code = Column(String(32), nullable=False, unique=True)
+    email = Column(String(255), nullable=False)
+    # 保留快照而非级联删除，防止删除 Team 抹掉未核对的远端操作。
+    team_id = Column(Integer, nullable=False, index=True)
+    pool_type = Column(String(20), nullable=False)
+    is_virtual_welfare_code = Column(Boolean, nullable=False, default=False)
+    baseline_record_count = Column(Integer, nullable=False, default=0)
+    minimum_members = Column(Integer, nullable=False)
+    status = Column(String(20), nullable=False, default="sending")
+    created_at = Column(DateTime, default=get_now, nullable=False)
+
+
 class RenewalRequest(Base):
     """兑换码续期请求表"""
     __tablename__ = "renewal_requests"
@@ -194,3 +211,13 @@ class Setting(Base):
     __table_args__ = (
         Index("idx_key", "key"),
     )
+
+
+class RateLimitBucket(Base):
+    """共享限流计数器；key 是 scope/identity 的不可逆摘要。"""
+
+    __tablename__ = "rate_limit_buckets"
+
+    key = Column(String(64), primary_key=True)
+    count = Column(Integer, nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)

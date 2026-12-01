@@ -8,10 +8,14 @@ import hashlib
 import logging
 import random
 import secrets
+import time
+from copy import deepcopy
 from urllib.parse import urlencode, urlparse
 from typing import Optional, Dict, Any, List
 from curl_cffi.requests import AsyncSession
+from app.config import settings
 from app.services.team_proxy import resolve_proxy_url
+from app.services.upstream_guard import UpstreamRequestGuard, parse_retry_after
 from app.services.team_fingerprints import (
     DEFAULT_FINGERPRINT_PROFILE,
     build_fingerprint_options,
@@ -38,11 +42,16 @@ class ChatGPTService:
     def __init__(self):
         """初始化 ChatGPT API 服务"""
         self.jwt_parser = JWTParser()
-        # 会话池：按标识符（如 Email 或 TeamID）隔离，防止身份泄漏并提高 CF 稳定性
+        # 会话池：按账号及 Team 隔离，复用连接和 Cookie。
         self._sessions: Dict[str, AsyncSession] = {}
         self._session_profiles: Dict[str, str] = {}
         self._session_proxy_signatures: Dict[str, Optional[str]] = {}
         self._session_lock = asyncio.Lock()
+        self._session_users: Dict[int, int] = {}
+        self._retired_sessions: Dict[int, AsyncSession] = {}
+        self._request_guard = UpstreamRequestGuard()
+        self._refresh_guard = UpstreamRequestGuard()
+        self._refresh_results: Dict[str, tuple] = {}
         self.proxy: Optional[str] = None
 
     async def _get_proxy_config(
@@ -85,25 +94,30 @@ class ChatGPTService:
         else:
             logger.info("创建 ChatGPT 会话代理: disabled")
 
+        ca_file = settings.upstream_ca_file.strip()
         session = AsyncSession(
             **build_fingerprint_options(profile),
             proxies=proxies,
             trust_env=False,
             timeout=30,
-            verify=False # 某些代理环境下需要，或根据需求开启
+            # TLS verification is always enabled. curl_cffi accepts a PEM bundle
+            # path here when a deployment needs to trust a private upstream CA.
+            verify=ca_file or True,
         )
         return session
 
     @staticmethod
     def _session_key(identifier: str, team_id: Optional[int] = None) -> str:
+        identifier = identifier.strip().lower()
         return f"team:{team_id}:identity:{identity_digest(identifier)}" if team_id is not None else identifier
 
     @staticmethod
     def _request_error(error: Exception, team_id: Optional[int]) -> str:
         # A proxy client's exception may embed its credential-bearing URL.
-        if team_id is not None:
-            return f"Team 远端请求失败（{type(error).__name__}，代码 {getattr(error, 'code', 0)}）"
-        return str(error)
+        return f"远端请求失败（{type(error).__name__}，代码 {getattr(error, 'code', 0)}）"
+
+    def get_account_cooldown(self, identifier: str) -> Optional[Dict[str, Any]]:
+        return self._request_guard.cooldown(identifier)
 
     async def _get_session(
         self, db_session: DBAsyncSession, identifier: str, team_id: Optional[int] = None
@@ -137,101 +151,143 @@ class ChatGPTService:
         json_data: Optional[Dict[str, Any]] = None,
         db_session: Optional[DBAsyncSession] = None,
         identifier: str = "default",
-        team_id: Optional[int] = None
+        team_id: Optional[int] = None,
+        retry: bool = True,
+        form_data: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        发送 HTTP 请求 (使用持久化隔离会话，提高 CF 通过率并防止污染)
-        """
-        # 尝试从 Header 或 Token 自动提取标识符，确保身份绝对隔离
+        """发送隔离请求；同账号串行，遵守上游冷却，凭据请求不跟随重定向。"""
+        supplied = {key.lower(): value for key, value in headers.items()}
         if identifier == "default":
-            # 优先从账号 ID 识别，这对 Team 邀请等操作最重要
-            acc_id = headers.get("chatgpt-account-id")
-            if acc_id:
-                identifier = f"acc_{acc_id}"
-            # 其次从 Token 解析邮箱
-            elif "Authorization" in headers:
-                token = headers["Authorization"].replace("Bearer ", "")
-                email = self.jwt_parser.extract_email(token)
-                if email:
-                    identifier = email
+            token = supplied.get("authorization", "").removeprefix("Bearer ")
+            email = self.jwt_parser.extract_email(token) if token else None
+            identifier = email or (
+                f"acc_{supplied['chatgpt-account-id']}"
+                if supplied.get("chatgpt-account-id") else identifier
+            )
+        identifier = identifier.strip().lower()
+        request_headers = {"accept": "application/json", "accept-language": "en-US,en;q=0.9"}
+        if urlparse(url).hostname == "chatgpt.com":
+            request_headers.update({"referer": "https://chatgpt.com/", "origin": "https://chatgpt.com"})
+        request_headers.update(supplied)
 
-        session = await self._get_session(db_session, identifier, team_id=team_id)
-        
-        # 补全基础浏览器请求头
-        base_headers = {
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Referer": "https://chatgpt.com/",
-            "Origin": "https://chatgpt.com",
-            "Connection": "keep-alive"
-        }
-        # 合并请求头，不要轻易覆盖 User-Agent 以免破坏 impersonate 的指纹
-        for k, v in base_headers.items():
-            if k not in headers:
-                headers[k] = v
-
-        for attempt in range(self.MAX_RETRIES):
+        async with self._request_guard.serialize(identifier):
+            blocked = self.get_account_cooldown(identifier)
+            if blocked:
+                return blocked
             try:
-                # 随机微小延迟，模拟真实用户行为
-                if attempt > 0:
-                    delay = self.RETRY_DELAYS[attempt-1] + random.uniform(0.5, 1.5)
-                    await asyncio.sleep(delay)
+                session = await self._get_session(db_session, identifier, team_id=team_id)
+            except Exception as exc:
+                self._request_guard.defer(identifier, 60, status_code=503, reason="会话初始化失败")
+                return {"success": False, "status_code": 0, "request_sent": False,
+                        "temporary": True, "error": self._request_error(exc, team_id)}
+            session_id = id(session)
+            self._session_users[session_id] = self._session_users.get(session_id, 0) + 1
+            try:
+                attempts = self.MAX_RETRIES if retry else 1
+                for attempt in range(attempts):
+                    try:
+                        if attempt:
+                            # 有界退避加抖动，避免并发失败后的集中重试。
+                            delay = self.RETRY_DELAYS[attempt - 1] + random.uniform(0.5, 1.5)
+                            await asyncio.sleep(delay)
+                        logger.info("[%s] 发送请求: %s %s (尝试 %s)",
+                                    identity_digest(identifier)[:12], method, urlparse(url).path, attempt + 1)
+                        options = {"headers": request_headers, "allow_redirects": False}
+                        if method == "GET":
+                            response = await session.get(url, **options)
+                        elif method == "POST":
+                            payload = {"data": form_data} if form_data is not None else {"json": json_data}
+                            response = await session.post(url, **options, **payload)
+                        elif method == "DELETE":
+                            response = await session.delete(url, **options, json=json_data)
+                        else:
+                            raise ValueError(f"不支持的 HTTP 方法: {method}")
 
-                logger.info(f"[{identity_digest(identifier)[:12]}] 发送请求: {method} {url} (尝试 {attempt + 1})")
+                        status = response.status_code
+                        response_headers = response.headers
+                        content_type = response_headers.get("content-type", "").lower()
+                        challenge = response_headers.get("cf-mitigated", "").lower() == "challenge"
+                        if challenge or "text/html" in content_type:
+                            seconds = max(1800, parse_retry_after(response_headers.get("retry-after"), default=0))
+                            self._request_guard.defer(identifier, seconds, status_code=403,
+                                                      reason="上游返回验证页面，请人工检查登录状态")
+                            return {"success": False, "status_code": status, "temporary": True,
+                                    "request_sent": True, "retry_after": seconds,
+                                    "error_code": "upstream_challenge",
+                                    "outcome_unknown": method == "POST" and (status < 400 or status >= 500),
+                                    "error": f"上游返回验证/HTML页面，已暂停该账号请求 {seconds} 秒，请人工检查"}
+                        if status == 429 or (status == 503 and response_headers.get("retry-after")):
+                            seconds = parse_retry_after(response_headers.get("retry-after"))
+                            self._request_guard.defer(identifier, seconds, status_code=status,
+                                                      reason="上游限流或暂时不可用")
+                            return {"success": False, "status_code": status, "temporary": True,
+                                    "request_sent": True, "retry_after": seconds,
+                                    "error_code": "upstream_rate_limited",
+                                    "error": f"上游暂时限制请求，请在 {seconds} 秒后重试"}
 
-                if method == "GET":
-                    response = await session.get(url, headers=headers)
-                elif method == "POST":
-                    response = await session.post(url, headers=headers, json=json_data)
-                elif method == "DELETE":
-                    response = await session.delete(url, headers=headers, json=json_data)
+                        if 200 <= status < 300:
+                            try:
+                                data = {} if status == 204 else response.json()
+                            except Exception:
+                                self._request_guard.defer(identifier, 60, status_code=503, reason="响应格式异常")
+                                return {"success": False, "status_code": status, "temporary": True,
+                                        "request_sent": True, "outcome_unknown": method == "POST",
+                                        "error_code": "upstream_invalid_response",
+                                        "error": "上游响应不是有效 JSON，无法确认操作结果"}
+                            return {"success": True, "status_code": status, "data": data, "error": None}
+                        if 300 <= status < 400:
+                            self._request_guard.defer(identifier, 300, status_code=403, reason="登录状态需要检查")
+                            return {"success": False, "status_code": status, "temporary": True,
+                                    "request_sent": True, "outcome_unknown": method == "POST",
+                                    "error_code": "upstream_redirect",
+                                    "error": "上游返回重定向，已停止请求，请检查登录状态"}
+                        if 400 <= status < 500:
+                            error_msg = response.text[:1024] or f"上游拒绝请求（HTTP {status}）"
+                            error_code = None
+                            try:
+                                data = response.json()
+                                if isinstance(data, dict):
+                                    info = data.get("error")
+                                    error_code = info.get("code") if isinstance(info, dict) else data.get("code") or info
+                                    if not isinstance(error_code, str):
+                                        error_code = None
+                                    error_msg = str(data.get("detail") or data.get("error_description") or info or error_msg)
+                            except Exception:
+                                # 保留有界纯文本错误，兼容未返回 JSON 的拒绝响应。
+                                pass
+                            if error_code == "token_invalidated":
+                                identity = identity_digest(identifier)
+                                self._refresh_results = {key: entry for key, entry in self._refresh_results.items() if entry[1] != identity}
+                                await self.clear_session(identifier, team_id=team_id)
+                            return {"success": False, "status_code": status, "request_sent": True,
+                                    "error": error_msg, "error_code": error_code}
+                        if attempt < attempts - 1:
+                            continue
+                        self._request_guard.defer(identifier, 60, status_code=503, reason="上游服务暂时不可用")
+                        return {"success": False, "status_code": status, "temporary": True,
+                                "request_sent": True, "error": f"上游服务器错误 {status}，已暂停请求60秒"}
+                    except asyncio.CancelledError:
+                        # 请求取消可能发生在上游已处理之后，阻止等待者立刻重发。
+                        self._request_guard.defer(identifier, 60, status_code=503, reason="请求已中断，结果需要核对")
+                        raise
+                    except Exception as exc:
+                        error = self._request_error(exc, team_id)
+                        logger.warning("请求异常: %s", error)
+                        if attempt < attempts - 1:
+                            continue
+                        self._request_guard.defer(identifier, 60, status_code=503, reason="连接失败")
+                        return {"success": False, "status_code": 0, "temporary": True,
+                                "request_sent": True, "error": error}
+                return {"success": False, "status_code": 0, "error": "未知错误"}
+            finally:
+                remaining = self._session_users[session_id] - 1
+                if remaining:
+                    self._session_users[session_id] = remaining
                 else:
-                    raise ValueError(f"不支持的 HTTP 方法: {method}")
-
-                status_code = response.status_code
-                logger.info(f"响应状态码: {status_code}")
-
-                if 200 <= status_code < 300:
-                    try:
-                        data = response.json()
-                    except Exception:
-                        data = {}
-                    return {"success": True, "status_code": status_code, "data": data, "error": None}
-
-                if 400 <= status_code < 500:
-                    error_msg = response.text
-                    error_code = None
-                    try:
-                        error_data = response.json()
-                        detail = error_data.get("detail", error_msg)
-                        # 确保 error_msg 是字符串，避免前端显示 [object Object]
-                        error_msg = str(detail) if not isinstance(detail, str) else detail
-                        if isinstance(error_data, dict):
-                            error_info = error_data.get("error")
-                            error_code = error_info.get("code") if isinstance(error_info, dict) else error_data.get("code")
-                    except Exception:
-                        pass
-                    
-                    if error_code == "token_invalidated" or "token_invalidated" in str(error_msg).lower():
-                        logger.warning("检测到 Token 失效，清理会话缓存: %s", identity_digest(identifier)[:12])
-                        await self.clear_session(identifier, team_id=team_id)
-                    
-                    logger.warning(f"客户端错误 {status_code}: {error_msg}")
-                    return {"success": False, "status_code": status_code, "error": error_msg, "error_code": error_code}
-
-                if status_code >= 500:
-                    if attempt < self.MAX_RETRIES - 1:
-                        continue
-                    return {"success": False, "status_code": status_code, "error": f"服务器错误 {status_code}"}
-
-            except Exception as e:
-                error = self._request_error(e, team_id)
-                logger.error("请求异常: %s", error)
-                if attempt < self.MAX_RETRIES - 1:
-                    continue
-                return {"success": False, "status_code": 0, "error": error}
-
-        return {"success": False, "status_code": 0, "error": "未知错误"}
+                    self._session_users.pop(session_id, None)
+                    retired = self._retired_sessions.pop(session_id, None)
+                    if retired is not None:
+                        await self._close_session(retired)
 
     async def send_invite(
         self,
@@ -250,7 +306,68 @@ class ChatGPTService:
             "chatgpt-account-id": account_id
         }
         json_data = {"email_addresses": [email], "role": "standard-user", "resend_emails": True}
-        return await self._make_request("POST", url, headers, json_data, db_session, identifier, team_id=team_id)
+        try:
+            result = await self._make_request(
+                "POST", url, headers, json_data, db_session, identifier,
+                team_id=team_id, retry=False,
+            )
+        except Exception as exc:
+            return {"success": False, "status_code": 0, "outcome_unknown": True,
+                    "error": self._request_error(exc, team_id)}
+
+        # An invite POST is not idempotent: once the request leaves this process,
+        # retrying after a timeout or 5xx could send a duplicate invitation.  Only
+        # report success after the upstream response explicitly names an invite.
+        if not result.get("success"):
+            result["outcome_unknown"] = result.get("request_sent") is not False and (
+                result.get("outcome_unknown", False)
+                or result.get("status_code", 0) >= 500
+                or result.get("status_code", 0) in (0, 408)
+            )
+            if not result["outcome_unknown"]:
+                result["data"] = {"account_invites": []}
+            return result
+
+        data = result.get("data")
+        if not isinstance(data, dict):
+            return {
+                "success": False,
+                "status_code": result.get("status_code", 0),
+                "error": "邀请响应格式无效，无法确认邀请是否创建",
+                "data": {"account_invites": []},
+                "outcome_unknown": True,
+            }
+
+        account_invites = data.get("account_invites")
+        if not isinstance(account_invites, list):
+            return {
+                "success": False,
+                "status_code": result.get("status_code", 0),
+                "error": "邀请响应未包含 account_invites，无法确认邀请是否创建",
+                "data": {"account_invites": []},
+                "outcome_unknown": True,
+            }
+        if not account_invites:
+            return {
+                "success": False,
+                "status_code": result.get("status_code", 0),
+                "error": "上游未创建邀请",
+                "data": data,
+                "outcome_unknown": False,
+            }
+
+        if not all(isinstance(item, dict) for item in account_invites):
+            return {"success": False, "status_code": result.get("status_code", 0),
+                    "outcome_unknown": True, "error": "邀请响应格式无效，需核对远端状态"}
+        target_email = email.strip().lower()
+        if not any(
+            isinstance(invite.get(field), str) and invite[field].strip().lower() == target_email
+            for invite in account_invites for field in ("email", "email_address")
+        ):
+            return {"success": False, "status_code": result.get("status_code", 0),
+                    "outcome_unknown": True, "error": "邀请响应未确认目标邮箱，需核对远端状态"}
+        result["outcome_unknown"] = False
+        return result
 
     async def get_members(
         self,
@@ -270,6 +387,7 @@ class ChatGPTService:
             result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
             if not result["success"]:
                 return {
+                    **result,
                     "success": False,
                     "members": [],
                     "total": 0,
@@ -278,8 +396,14 @@ class ChatGPTService:
                     "status_code": result.get("status_code"),
                 }
             data = result["data"]
-            items = data.get("items", [])
-            total = data.get("total", 0)
+            if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not all(
+                isinstance(item, dict) for item in data["items"]
+            ):
+                return {"success": False, "members": [], "total": 0, "error": "成员列表响应格式无效"}
+            items = data["items"]
+            total = data.get("total", len(items))
+            if not isinstance(total, int) or isinstance(total, bool) or total < 0 or (not items and total > len(all_members)):
+                return {"success": False, "members": [], "total": 0, "error": "成员列表分页不完整"}
             all_members.extend(items)
             if len(all_members) >= total:
                 break
@@ -303,6 +427,7 @@ class ChatGPTService:
         result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
         if not result["success"]:
             return {
+                **result,
                 "success": False,
                 "items": [],
                 "total": 0,
@@ -311,7 +436,11 @@ class ChatGPTService:
                 "status_code": result.get("status_code"),
             }
         data = result["data"]
-        items = data.get("items", [])
+        if not isinstance(data, dict) or not isinstance(data.get("items"), list) or not all(
+            isinstance(item, dict) for item in data["items"]
+        ):
+            return {"success": False, "items": [], "total": 0, "error": "邀请列表响应格式无效"}
+        items = data["items"]
         return {"success": True, "items": items, "total": len(items), "error": None}
 
     async def delete_invite(
@@ -368,7 +497,6 @@ class ChatGPTService:
             "Authorization": f"Bearer {access_token}",
             "chatgpt-account-id": account_id,
             "oai-language": "zh-CN",
-            "sec-ch-ua-platform": '"Windows"'
         }
         json_data = {"feature": feature, "value": value}
         return await self._make_request("POST", url, headers, json_data, db_session, identifier, team_id=team_id)
@@ -386,6 +514,7 @@ class ChatGPTService:
         result = await self._make_request("GET", url, headers, db_session=db_session, identifier=identifier, team_id=team_id)
         if not result["success"]:
             return {
+                **result,
                 "success": False,
                 "accounts": [],
                 "error": result["error"],
@@ -394,9 +523,15 @@ class ChatGPTService:
             }
         
         data = result["data"]
+        if not isinstance(data, dict) or not isinstance(data.get("accounts"), dict):
+            return {"success": False, "accounts": [], "temporary": True,
+                    "error": "账户列表响应格式无效", "error_code": "upstream_invalid_response"}
         accounts_data = data.get("accounts", {})
         team_accounts = []
         for aid, info in accounts_data.items():
+            if not isinstance(info, dict) or not isinstance(info.get("account"), dict) or not isinstance(info.get("entitlement", {}), dict):
+                return {"success": False, "accounts": [], "temporary": True,
+                        "error": "账户详情响应格式无效", "error_code": "upstream_invalid_response"}
             account = info.get("account", {})
             entitlement = info.get("entitlement", {})
             if account.get("plan_type") == "team":
@@ -441,7 +576,7 @@ class ChatGPTService:
             url += f"?exchange_workspace_token=true&workspace_id={account_id}&reason=setCurrentAccount"
             
         headers = {
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+            "Accept": "application/json",
             "Cookie": f"__Secure-next-auth.session-token={session_token}"
         }
         
@@ -449,45 +584,20 @@ class ChatGPTService:
         if identifier == "default":
             identifier = f"st_{hashlib.sha256(session_token.encode()).hexdigest()}"
 
-        session = await self._get_session(db_session, identifier, team_id=team_id)
-        try:
-            # 手动合并基础头
-            headers["Referer"] = "https://chatgpt.com/"
-            headers["Connection"] = "keep-alive"
-            
-            response = await session.get(url, headers=headers)
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except Exception:
-                    return {"success": False, "error": "无法解析会话 JSON 响应"}
-                
-                at = data.get("accessToken")
-                st = data.get("sessionToken")
-                id_token = data.get("idToken") or data.get("id_token")
-                if at:
-                    return {
-                        "success": True,
-                        "access_token": at,
-                        "session_token": st,
-                        "id_token": id_token,
-                    }
-                
-                # 如果 200 但没有 token，可能是被拦截或格式变了
-                error_msg = str(data.get("detail") or data.get("error") or "响应中未包含 accessToken")
-                return {"success": False, "error": error_msg}
-            else:
-                error_text = response.text
-                try:
-                    error_data = response.json()
-                    error_msg = error_data.get("detail") or error_data.get("error") or error_text
-                    if not isinstance(error_msg, str):
-                        error_msg = str(error_msg)
-                except:
-                    error_msg = error_text
-                return {"success": False, "status_code": response.status_code, "error": error_msg}
-        except Exception as e:
-            return {"success": False, "error": self._request_error(e, team_id)}
+        result = await self._make_request(
+            "GET", url, headers, db_session=db_session, identifier=identifier,
+            team_id=team_id, retry=False,
+        )
+        if not result["success"]:
+            return result
+        data = result.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("accessToken"), str) or not data["accessToken"]:
+            self._request_guard.defer(identifier, 60, status_code=503, reason="会话响应格式异常")
+            return {"success": False, "temporary": True, "error_code": "upstream_invalid_response",
+                    "error": "会话响应未包含有效 accessToken"}
+        return {"success": True, "access_token": data["accessToken"],
+                "session_token": data.get("sessionToken"),
+                "id_token": data.get("idToken") or data.get("id_token")}
 
     async def refresh_access_token_with_refresh_token(
         self,
@@ -496,6 +606,35 @@ class ChatGPTService:
         db_session: DBAsyncSession,
         identifier: str = "default",
         team_id: Optional[int] = None
+    ) -> Dict[str, Any]:
+        """合并同账号同凭据的并发刷新，短暂保留轮换结果供等待者落库。"""
+        if identifier == "default":
+            identifier = f"rt_{hashlib.sha256(refresh_token.encode()).hexdigest()}"
+        identity = identity_digest(identifier)
+        key = hashlib.sha256(f"{client_id}\0{refresh_token}".encode()).hexdigest()
+        async with self._refresh_guard.serialize(identity):
+            now = time.monotonic()
+            self._refresh_results = {key: entry for key, entry in self._refresh_results.items() if entry[0] > now}
+            cached = self._refresh_results.get(key)
+            if cached and cached[1] == identity:
+                return deepcopy(cached[2])
+            result = await self._refresh_access_token_once(
+                refresh_token, client_id, db_session, identifier=identifier, team_id=team_id,
+            )
+            if result.get("success"):
+                # OAuth 可以只返回新 AT；此时本次输入 RT 仍是当前凭据。
+                result = {**result, "refresh_token": result.get("refresh_token") or refresh_token}
+                # 后续轮换后，旧凭据的短期缓存也指向最新结果，防止迟到的
+                # 并发调用把已轮换的 RT 覆盖回数据库。不在锁内开启新 DB 事务。
+                for prior_key, entry in list(self._refresh_results.items()):
+                    if entry[1] == identity and entry[3] == client_id and entry[2].get("refresh_token") == refresh_token:
+                        self._refresh_results[prior_key] = (entry[0], identity, deepcopy(result), client_id)
+                self._refresh_results[key] = (time.monotonic() + 60, identity, deepcopy(result), client_id)
+            return result
+
+    async def _refresh_access_token_once(
+        self, refresh_token: str, client_id: str, db_session: DBAsyncSession,
+        identifier: str, team_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         """使用 refresh_token 刷新 AT（兼容多端点/多请求格式）。"""
         if identifier == "default":
@@ -513,17 +652,21 @@ class ChatGPTService:
 
         result = await self._make_request(
             "POST", primary_url, primary_headers, primary_payload, db_session, identifier,
-            team_id=team_id,
+            team_id=team_id, retry=False,
         )
         if result["success"]:
-            data = result.get("data", {})
-            return {
-                "success": True,
-                "access_token": data.get("access_token"),
-                "id_token": data.get("id_token"),
-                "refresh_token": data.get("refresh_token"),
-                "data": data
-            }
+            return self._token_result(result, identifier)
+
+        # 只在明确拒绝请求格式/端点时兼容旧端点。超时、限流和服务端错误
+        # 不能重复提交可能已轮换的 refresh_token。
+        if result.get("temporary") or result.get("status_code") not in (400, 404, 415):
+            return result
+        if result.get("error_code") in {"invalid_grant", "token_invalidated", "account_deactivated", "account_suspended", "account_not_found", "user_not_found", "deactivated_workspace"}:
+            return result
+        if result.get("status_code") == 400 and result.get("error_code") not in {
+            "unsupported", "unsupported_grant_type", "unsupported_media_type", "unsupported_endpoint",
+        }:
+            return result
 
         # 方案 2：回退到 auth0.openai.com + x-www-form-urlencoded
         # 某些 OAuth 客户端（尤其是 app_xxx）在该端点成功率更高。
@@ -539,43 +682,23 @@ class ChatGPTService:
             "Accept": "application/json"
         }
 
-        session = await self._get_session(db_session, identifier, team_id=team_id)
-        try:
-            response = await session.post(fallback_url, headers=fallback_headers, data=fallback_form)
-            if 200 <= response.status_code < 300:
-                data = response.json()
-                return {
-                    "success": True,
-                    "access_token": data.get("access_token"),
-                    "id_token": data.get("id_token"),
-                    "refresh_token": data.get("refresh_token"),
-                    "data": data
-                }
+        fallback = await self._make_request(
+            "POST", fallback_url, fallback_headers, db_session=db_session,
+            identifier=identifier, team_id=team_id, retry=False, form_data=fallback_form,
+        )
+        if not fallback["success"]:
+            return fallback
+        return self._token_result(fallback, identifier)
 
-            # 带上主流程失败信息，便于排查 client_id / rt 不匹配等问题
-            fallback_error = response.text
-            try:
-                fallback_json = response.json()
-                detail = fallback_json.get("error_description") or fallback_json.get("error") or fallback_error
-                fallback_error = str(detail)
-            except Exception:
-                pass
-
-            return {
-                "success": False,
-                "error": (
-                    f"refresh_token 刷新失败。primary={result.get('error')} ; "
-                    f"fallback_status={response.status_code} fallback_error={fallback_error}"
-                ),
-                "status_code": response.status_code,
-                "error_code": result.get("error_code")
-            }
-        except Exception as e:
-            return {
-                "success": False,
-                "error": f"refresh_token 刷新异常: {self._request_error(e, team_id)}; primary={result.get('error')}",
-                "error_code": result.get("error_code")
-            }
+    def _token_result(self, result: Dict[str, Any], identifier: str) -> Dict[str, Any]:
+        data = result.get("data")
+        if not isinstance(data, dict) or not isinstance(data.get("access_token"), str) or not data["access_token"]:
+            self._request_guard.defer(identifier, 60, status_code=503, reason="Token 响应格式异常")
+            return {"success": False, "temporary": True, "error_code": "upstream_invalid_response",
+                    "error": "Token 响应未包含有效 access_token"}
+        return {"success": True, "access_token": data["access_token"],
+                "id_token": data.get("id_token"), "refresh_token": data.get("refresh_token"),
+                "data": data}
 
     def create_oauth_authorize_url(
         self,
@@ -635,47 +758,50 @@ class ChatGPTService:
         }
         headers = {"Content-Type": "application/json"}
 
-        result = await self._make_request("POST", url, headers, payload, db_session, identifier)
+        result = await self._make_request("POST", url, headers, payload, db_session, identifier, retry=False)
         if not result["success"]:
             return {
+                **result,
                 "success": False,
                 "error": f"code 换 token 失败: {result.get('error', '未知错误')}"
             }
 
-        data = result.get("data", {})
-        return {
-            "success": True,
-            "access_token": data.get("access_token"),
-            "refresh_token": data.get("refresh_token"),
-            "id_token": data.get("id_token"),
-            "data": data,
-        }
+        return self._token_result(result, identifier)
 
     async def clear_session(self, identifier: Optional[str] = None, team_id: Optional[int] = None):
         """清理指定身份的会话，若不提供则清理所有"""
         if identifier:
             key = self._session_key(identifier, team_id)
             if key in self._sessions:
-                try:
-                    await self._sessions[key].close()
-                except:
-                    pass
-                del self._sessions[key]
+                session = self._sessions.pop(key)
                 self._session_profiles.pop(key, None)
                 self._session_proxy_signatures.pop(key, None)
+                await self._retire_session(session)
         else:
             await self.close()
 
     async def close(self):
         """关闭所有会话"""
-        for session in self._sessions.values():
-            try:
-                await session.close()
-            except:
-                pass
+        sessions = list(self._sessions.values())
         self._sessions.clear()
         self._session_profiles.clear()
         self._session_proxy_signatures.clear()
+        self._refresh_results.clear()
+        for session in sessions:
+            await self._retire_session(session)
+
+    async def _retire_session(self, session: AsyncSession):
+        if self._session_users.get(id(session), 0):
+            self._retired_sessions[id(session)] = session
+        else:
+            await self._close_session(session)
+
+    @staticmethod
+    async def _close_session(session: AsyncSession):
+        try:
+            await session.close()
+        except Exception:
+            logger.warning("关闭远端会话失败")
 
 
 # 创建全局实例

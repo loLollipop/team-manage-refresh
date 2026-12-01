@@ -9,6 +9,12 @@
 ### 请求信息
 - **方法**: `POST`
 - **Content-Type**: `application/json`
+- **可选认证**: 在管理员后台的“Webhook 专用密钥”已配置时，通知会携带
+  `X-API-Key: <Webhook 专用密钥>`。未配置时不会发送该 Header。
+
+> Webhook 专用密钥与用于调用管理员接口的管理员 API Key 是两个独立凭据，且不能相同。
+> 旧版本会将管理员 API Key 发给 Webhook；升级后不会再这样做。接收端如曾用该管理员
+> API Key 校验预警请求，必须改为校验新的 Webhook 专用密钥，或暂时接受无认证 Header。
 
 ### 请求 Payload 示例
 ```json
@@ -32,7 +38,7 @@
 - **认证方式**:
   1. **Session 认证**: 浏览器访问时自动使用。
   2. **API Key 认证**: 对接程序建议使用此方式。在 `Header` 中添加 `X-API-Key`。
-- **配置位置**: 管理员后台 -> 系统设置 -> 库存预警 Webhook -> API Key。
+- **配置位置**: 管理员后台 -> 系统设置 -> 库存预警 Webhook -> 管理员 API Key。
 
 ### 导入模式 A：单账号导入 (Single)
 适用于逐个导入账号。

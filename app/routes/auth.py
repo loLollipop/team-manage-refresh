@@ -3,9 +3,7 @@
 处理管理员登录和登出
 """
 import logging
-import time
-from threading import Lock
-from typing import Dict, Optional, Tuple
+from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -13,53 +11,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.services.auth import auth_service
-from app.dependencies.auth import get_current_user
+from app.dependencies.auth import get_current_user, optional_user
+from app.dependencies.rate_limit import client_identity, limit_login, limit_password_change
 
 logger = logging.getLogger(__name__)
 
 
-# 登录失败节流：同一来源 IP 在 15 分钟内最多允许 10 次失败登录尝试。
-# 仅为反暴力破解兜底，不替代密码强度/审计策略。
-_LOGIN_WINDOW_SECONDS = 15 * 60
-_LOGIN_MAX_FAILURES = 10
-_login_failures: Dict[str, Tuple[int, float]] = {}  # ip -> (count, window_start_epoch)
-_login_failures_lock = Lock()
-
-
 def _client_key(request: Request) -> str:
-    """使用 Uvicorn 按可信代理配置处理后的客户端地址进行限流。"""
-    if request.client:
-        return request.client.host or "unknown"
-    return "unknown"
-
-
-def _check_login_rate_limit(ip: str) -> Optional[int]:
-    """返回 None 表示允许；返回整数表示需等待的秒数。"""
-    now = time.time()
-    with _login_failures_lock:
-        count, window_start = _login_failures.get(ip, (0, now))
-        if now - window_start >= _LOGIN_WINDOW_SECONDS:
-            # 窗口已过，重置
-            _login_failures.pop(ip, None)
-            return None
-        if count >= _LOGIN_MAX_FAILURES:
-            return int(_LOGIN_WINDOW_SECONDS - (now - window_start))
-        return None
-
-
-def _record_login_failure(ip: str) -> None:
-    now = time.time()
-    with _login_failures_lock:
-        count, window_start = _login_failures.get(ip, (0, now))
-        if now - window_start >= _LOGIN_WINDOW_SECONDS:
-            count = 0
-            window_start = now
-        _login_failures[ip] = (count + 1, window_start)
-
-
-def _clear_login_failures(ip: str) -> None:
-    with _login_failures_lock:
-        _login_failures.pop(ip, None)
+    return client_identity(request)
 
 # 创建路由器
 router = APIRouter(
@@ -71,13 +30,13 @@ router = APIRouter(
 # 请求模型
 class LoginRequest(BaseModel):
     """登录请求"""
-    password: str = Field(..., description="管理员密码", min_length=1)
+    password: str = Field(..., description="管理员密码", min_length=1, max_length=1024)
 
 
 class ChangePasswordRequest(BaseModel):
     """修改密码请求"""
-    old_password: str = Field(..., description="旧密码", min_length=1)
-    new_password: str = Field(..., description="新密码", min_length=6)
+    old_password: str = Field(..., description="旧密码", min_length=1, max_length=1024)
+    new_password: str = Field(..., description="新密码", min_length=12, max_length=1024)
 
 
 # 响应模型
@@ -122,14 +81,7 @@ async def login(
         ip = _client_key(request)
         logger.info(f"管理员登录请求 (ip={ip})")
 
-        retry_after = _check_login_rate_limit(ip)
-        if retry_after is not None:
-            logger.warning(f"登录速率限制触发: ip={ip}, 需等待 {retry_after}s")
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=f"登录失败次数过多，请 {max(retry_after, 1)} 秒后再试",
-                headers={"Retry-After": str(max(retry_after, 1))}
-            )
+        await limit_login(request, db)
 
         # 验证密码
         result = await auth_service.verify_admin_login(
@@ -138,20 +90,17 @@ async def login(
         )
 
         if not result["success"]:
-            _record_login_failure(ip)
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
-                detail=result["error"]
+                detail="密码错误或登录暂不可用"
             )
-
-        # 登录成功，清理失败计数
-        _clear_login_failures(ip)
 
         # 设置 Session
         request.session["user"] = {
             "username": "admin",
             "is_admin": True
         }
+        request.session["auth_session_version"] = result["session_version"]
 
         logger.info("管理员登录成功，Session 已创建")
 
@@ -222,6 +171,7 @@ async def change_password(
     """
     try:
         logger.info("管理员修改密码请求")
+        await limit_password_change(request, db)
 
         # 修改密码
         result = await auth_service.change_admin_password(
@@ -258,7 +208,10 @@ async def change_password(
 
 
 @router.get("/status")
-async def get_auth_status(request: Request):
+async def get_auth_status(
+    request: Request,
+    current_user: Optional[dict] = Depends(optional_user),
+):
     """
     获取认证状态
 
@@ -268,9 +221,7 @@ async def get_auth_status(request: Request):
     Returns:
         认证状态
     """
-    user = request.session.get("user")
-
     return {
-        "authenticated": user is not None,
-        "user": user
+        "authenticated": current_user is not None,
+        "user": current_user
     }

@@ -9,14 +9,14 @@ import re
 from typing import Any, Optional, List, Dict, Literal
 from fastapi import APIRouter, Depends, HTTPException, Query, status, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
-from sqlalchemy import select, func, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from pydantic import BaseModel, Field
 
 from app.database import AsyncSessionLocal, get_db
 from app.dependencies.auth import require_admin
-from app.services.team import TeamService
-from app.services.redemption import RedemptionService
+from app.services.team import team_service
+from app.services.redemption import redemption_service
 from app.services.warranty import warranty_service
 from app.services.chatgpt import chatgpt_service
 from app.services.team_proxy import describe_team_proxy, save_team_proxy
@@ -31,7 +31,7 @@ from app.services.settings import (
     DEFAULT_UI_THEME,
     DEFAULT_UI_STYLE,
 )
-from app.models import RedemptionCode, RedemptionRecord, RenewalRequest, Team
+from app.models import RedemptionCode, RedemptionRecord, Team
 from app.utils.time_utils import get_now
 from app.utils.proxy import mask_proxy_url, normalize_proxy_url
 
@@ -42,10 +42,6 @@ router = APIRouter(
     prefix="/admin",
     tags=["admin"]
 )
-
-# 服务实例
-team_service = TeamService()
-redemption_service = RedemptionService()
 
 
 async def resolve_ui_theme(db: AsyncSession) -> str:
@@ -60,14 +56,6 @@ async def resolve_ui_style(db: AsyncSession) -> str:
     return settings_service.normalize_ui_style(
         await settings_service.get_setting(db, "ui_style", DEFAULT_UI_STYLE)
     )
-
-
-async def get_pending_renewal_request_count(db: AsyncSession) -> int:
-    """获取待处理续期请求数量。"""
-    result = await db.execute(
-        select(func.count(RenewalRequest.id)).where(RenewalRequest.status == "pending")
-    )
-    return int(result.scalar() or 0)
 
 
 async def resolve_admin_profile(db: AsyncSession) -> Dict[str, str]:
@@ -93,7 +81,7 @@ async def build_admin_base_context(
         "active_page": active_page,
         "ui_theme": await resolve_ui_theme(db),
         "ui_style": await resolve_ui_style(db),
-        "pending_renewal_request_count": await get_pending_renewal_request_count(db),
+        "pending_renewal_request_count": await warranty_service.get_pending_renewal_request_count(db),
         "admin_profile": await resolve_admin_profile(db),
     }
 
@@ -2032,6 +2020,9 @@ async def settings_page(
             "webhook_url": await settings_service.get_setting(db, "webhook_url", ""),
             "low_stock_threshold": await settings_service.get_setting(db, "low_stock_threshold", "10"),
             "api_key": await settings_service.get_setting(db, "api_key", ""),
+            "webhook_secret_configured": bool(
+                await settings_service.get_setting(db, "webhook_secret", "")
+            ),
             "token_refresh_interval_minutes": await settings_service.get_setting(db, "token_refresh_interval_minutes", "30"),
             "token_refresh_window_hours": await settings_service.get_setting(db, "token_refresh_window_hours", "2"),
             "token_refresh_client_id": await settings_service.get_setting(db, "token_refresh_client_id", ""),
@@ -2088,7 +2079,11 @@ class WebhookSettingsRequest(BaseModel):
     """Webhook 设置请求"""
     webhook_url: str = Field("", description="Webhook URL")
     low_stock_threshold: int = Field(10, description="库存阈值")
-    api_key: str = Field("", description="API Key")
+    # 旧客户端不会提交这两个可选字段；None 表示保留现有管理员 API Key。
+    api_key: Optional[str] = Field(None, description="管理员 API Key")
+    # 空字符串也表示保留，必须结合 clear_webhook_secret 才能清空已有密钥。
+    webhook_secret: Optional[str] = Field(None, description="Webhook 专用密钥")
+    clear_webhook_secret: bool = Field(False, description="清空 Webhook 专用密钥")
 
 
 class TokenRefreshSettingsRequest(BaseModel):
@@ -2442,7 +2437,7 @@ async def renewal_requests_pending_count(
 ):
     """轻量级"待处理任务"计数：供前端定时同步顶栏 badge，避免多标签页错位。"""
     try:
-        count = await get_pending_renewal_request_count(db)
+        count = await warranty_service.get_pending_renewal_request_count(db)
         return JSONResponse(
             status_code=status.HTTP_200_OK,
             content={"success": True, "pending_count": count},
@@ -2666,18 +2661,60 @@ async def update_webhook_settings(
     current_user: dict = Depends(require_admin)
 ):
     """
-    更新 Webhook 和 API Key 设置
+    更新 Webhook、管理员 API Key 和 Webhook 专用密钥设置。
     """
     try:
         from app.services.settings import settings_service
 
-        logger.info(f"管理员更新 Webhook/API 配置: url={webhook_data.webhook_url}, threshold={webhook_data.low_stock_threshold}")
+        logger.info(
+            "管理员更新 Webhook 配置: url=%s, threshold=%s",
+            webhook_data.webhook_url,
+            webhook_data.low_stock_threshold,
+        )
+
+        # 凭据保留和强度校验使用当前数据库值，不能用其他 worker 的过期缓存。
+        from app.models import Setting
+        credentials = dict((await db.execute(
+            select(Setting.key, Setting.value).where(Setting.key.in_(("api_key", "webhook_secret")))
+        )).all())
+        existing_api_key = credentials.get("api_key") or ""
+        existing_webhook_secret = credentials.get("webhook_secret") or ""
+        api_key = (
+            webhook_data.api_key.strip()
+            if webhook_data.api_key is not None
+            else existing_api_key
+        )
+        submitted_secret = (
+            webhook_data.webhook_secret.strip()
+            if webhook_data.webhook_secret is not None
+            else ""
+        )
+        webhook_secret = (
+            ""
+            if webhook_data.clear_webhook_secret
+            else (submitted_secret or existing_webhook_secret)
+        )
+
+        if api_key and webhook_secret and api_key == webhook_secret:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"success": False, "error": "Webhook 专用密钥不能与管理员 API Key 相同"},
+            )
+
+        if api_key and api_key != existing_api_key and not 32 <= len(api_key) <= 1024:
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": "新管理员 API Key 须为 32 至 1024 个字符，请生成随机密钥"},
+            )
 
         settings = {
             "webhook_url": webhook_data.webhook_url.strip(),
             "low_stock_threshold": str(webhook_data.low_stock_threshold),
-            "api_key": webhook_data.api_key.strip()
         }
+        if webhook_data.api_key is not None:
+            settings["api_key"] = api_key
+        if webhook_data.clear_webhook_secret or submitted_secret:
+            settings["webhook_secret"] = webhook_secret
 
         success = await settings_service.update_settings(db, settings)
 
@@ -2921,6 +2958,8 @@ async def update_warranty_auto_kick_settings(
         applied_interval = configure_warranty_auto_kick_job(
             auto_kick_data.enabled,
             auto_kick_data.interval_hours,
+            new_unauth,
+            new_admin_inv,
         )
 
         message_parts = []

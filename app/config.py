@@ -33,7 +33,8 @@ class Settings(BaseSettings):
     secret_key: str = "your-secret-key-here-change-in-production"
     session_secret_key: str = ""
     encryption_key: str = ""
-    admin_password: str = "admin123"
+    # 空值表示由已初始化数据库中的管理员密码接管；首次初始化必须显式提供。
+    admin_password: str = ""
     # Cookie 是否仅允许 HTTPS (生产环境应设为 True)
     session_cookie_secure: bool = False
 
@@ -44,6 +45,9 @@ class Settings(BaseSettings):
     # 代理配置
     proxy: str = ""
     proxy_enabled: bool = False
+    # Optional PEM bundle used to validate TLS certificates for ChatGPT upstream calls.
+    # Leave empty to use the operating system's trusted certificate store.
+    upstream_ca_file: str = ""
 
     # JWT 配置
     jwt_verify_signature: bool = False

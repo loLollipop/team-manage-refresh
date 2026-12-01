@@ -176,16 +176,17 @@ class NotificationProxySupportTests(unittest.IsolatedAsyncioTestCase):
         FakeHTTPXAsyncClient.instances.clear()
         service = NotificationService()
 
-        async def fake_get_setting(_session, key, default=None, use_cache=True):
+        async def fake_get_config(_session):
             values = {
                 "webhook_url": "https://example.com/webhook",
                 "low_stock_threshold": "10",
                 "api_key": "api-key",
+                "webhook_secret": "webhook-secret",
             }
-            return values.get(key, default)
+            return values
 
         with patch("app.services.notification.AsyncSessionLocal", return_value=DummySessionContext()):
-            with patch("app.services.notification.settings_service.get_setting", new=fake_get_setting):
+            with patch.object(service, "_get_webhook_config", new=fake_get_config):
                 with patch(
                     "app.services.notification.settings_service.get_proxy_config",
                     new=AsyncMock(return_value={"enabled": True, "proxy": "socks5h://127.0.0.1:1080"}),
@@ -205,21 +206,26 @@ class NotificationProxySupportTests(unittest.IsolatedAsyncioTestCase):
             FakeHTTPXAsyncClient.instances[0].kwargs["proxy"],
             "socks5h://127.0.0.1:1080",
         )
+        self.assertEqual(
+            FakeHTTPXAsyncClient.instances[0].posts[0][1]["headers"],
+            {"X-API-Key": "webhook-secret"},
+        )
 
     async def test_check_and_notify_low_stock_omits_proxy_when_disabled(self):
         FakeHTTPXAsyncClient.instances.clear()
         service = NotificationService()
 
-        async def fake_get_setting(_session, key, default=None, use_cache=True):
+        async def fake_get_config(_session):
             values = {
                 "webhook_url": "https://example.com/webhook",
                 "low_stock_threshold": "10",
                 "api_key": "api-key",
+                "webhook_secret": "webhook-secret",
             }
-            return values.get(key, default)
+            return values
 
         with patch("app.services.notification.AsyncSessionLocal", return_value=DummySessionContext()):
-            with patch("app.services.notification.settings_service.get_setting", new=fake_get_setting):
+            with patch.object(service, "_get_webhook_config", new=fake_get_config):
                 with patch(
                     "app.services.notification.settings_service.get_proxy_config",
                     new=AsyncMock(return_value={"enabled": False, "proxy": "socks5://127.0.0.1:1080"}),
@@ -236,6 +242,10 @@ class NotificationProxySupportTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(success)
         self.assertIsNone(FakeHTTPXAsyncClient.instances[0].kwargs["proxy"])
+        self.assertEqual(
+            FakeHTTPXAsyncClient.instances[0].posts[0][1]["headers"],
+            {"X-API-Key": "webhook-secret"},
+        )
 
 
 if __name__ == "__main__":

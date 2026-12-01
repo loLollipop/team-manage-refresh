@@ -14,6 +14,8 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 
 class DatabaseInitializationCommandTests(unittest.TestCase):
+    STRONG_PASSWORD = "Initial-Admin-Password!2026"
+
     def run_init(self, database_path, password):
         env = os.environ.copy()
         env.update(
@@ -41,7 +43,7 @@ class DatabaseInitializationCommandTests(unittest.TestCase):
     def test_initialization_creates_missing_parent_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "data" / "nested" / "team.db"
-            self.assert_init_succeeded(self.run_init(database_path, "test-password"))
+            self.assert_init_succeeded(self.run_init(database_path, self.STRONG_PASSWORD))
             self.assertEqual(self.read_settings(database_path)["initialized"], "true")
 
     def test_long_password_uses_auth_service_hash_and_repeat_preserves_settings(self):
@@ -60,7 +62,7 @@ class DatabaseInitializationCommandTests(unittest.TestCase):
     def test_initialization_preserves_existing_settings_without_initialized_marker(self):
         with tempfile.TemporaryDirectory() as directory:
             database_path = Path(directory) / "team.db"
-            self.assert_init_succeeded(self.run_init(database_path, "existing-password"))
+            self.assert_init_succeeded(self.run_init(database_path, self.STRONG_PASSWORD))
             with closing(sqlite3.connect(database_path)) as connection:
                 connection.execute("DELETE FROM settings WHERE key = 'initialized'")
                 connection.execute("UPDATE settings SET value = 'WARNING' WHERE key = 'log_level'")
@@ -68,9 +70,17 @@ class DatabaseInitializationCommandTests(unittest.TestCase):
                 connection.commit()
             original_settings = self.read_settings(database_path)
 
-            self.assert_init_succeeded(self.run_init(database_path, "replacement-password"))
+            self.assert_init_succeeded(self.run_init(database_path, "Replacement-Admin-Password!2026"))
             current_settings = self.read_settings(database_path)
             self.assertEqual(current_settings["initialized"], "true")
             self.assertEqual(current_settings["default_team_max_members"], "6")
             for key, value in original_settings.items():
                 self.assertEqual(current_settings[key], value)
+
+    def test_initialization_rejects_empty_or_default_first_admin_password(self):
+        for password in ("", "admin123"):
+            with self.subTest(password=password or "empty"), tempfile.TemporaryDirectory() as directory:
+                database_path = Path(directory) / "team.db"
+                result = self.run_init(database_path, password)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("管理员密码", result.stderr)

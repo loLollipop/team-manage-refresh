@@ -7,75 +7,6 @@ function getCurrentPoolType() {
  * GPT Team 管理系统 - 通用 JavaScript
  */
 
-function escapeHtml(value) {
-    if (value === null || value === undefined) return '';
-    return String(value)
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-}
-
-function extractErrorText(payload) {
-    if (payload === null || payload === undefined) return '';
-    if (typeof payload === 'string') return payload;
-
-    if (Array.isArray(payload)) {
-        return payload
-            .map(item => {
-                if (!item) return '';
-                if (typeof item === 'string') return item;
-                if (item.msg !== undefined) return String(item.msg);
-                if (item.detail !== undefined) return extractErrorText(item.detail);
-                if (item.error !== undefined) return extractErrorText(item.error);
-                try {
-                    return JSON.stringify(item);
-                } catch (_) {
-                    return String(item);
-                }
-            })
-            .filter(Boolean)
-            .join('；');
-    }
-
-    if (typeof payload === 'object') {
-        if (payload.detail !== undefined) return extractErrorText(payload.detail);
-        if (payload.error !== undefined) return extractErrorText(payload.error);
-        if (payload.message !== undefined) return extractErrorText(payload.message);
-        if (payload.msg !== undefined) return extractErrorText(payload.msg);
-        if (payload.reason !== undefined) return extractErrorText(payload.reason);
-        try {
-            return JSON.stringify(payload);
-        } catch (_) {
-            return String(payload);
-        }
-    }
-
-    return String(payload);
-}
-
-function normalizeRawErrorMessage(rawMessage) {
-    let message = extractErrorText(rawMessage).trim();
-    if (!message) return '';
-
-    for (let i = 0; i < 2; i++) {
-        const trimmed = message.trim();
-        if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) break;
-
-        try {
-            const parsed = JSON.parse(trimmed);
-            const extracted = extractErrorText(parsed).trim();
-            if (!extracted || extracted === trimmed) break;
-            message = extracted;
-        } catch (_) {
-            break;
-        }
-    }
-
-    return message.replace(/\s+/g, ' ').trim();
-}
-
 function isTechnicalLogMessage(message) {
     const normalized = String(message || '').trim();
     if (!normalized) return false;
@@ -844,9 +775,90 @@ function closeFloatingDropdowns() {
     });
 }
 
+function toggleDropdown(id, triggerEl = null) {
+    const menu = document.getElementById(id);
+    if (!menu) return;
+    const shouldShow = !menu.classList.contains('show');
+    closeFloatingDropdowns();
+    if (shouldShow) {
+        menu.classList.add('show');
+        positionFloatingDropdown(menu, triggerEl);
+        requestAnimationFrame(() => positionFloatingDropdown(menu));
+        if (typeof setDropdownSectionState === 'function') {
+            setDropdownSectionState(menu, true);
+        }
+    }
+}
+
+let floatingDropdownListenersBound = false;
+function initFloatingDropdowns() {
+    mountFloatingDropdownsToBody();
+    if (floatingDropdownListenersBound) return;
+    floatingDropdownListenersBound = true;
+    const reposition = () => {
+        document.querySelectorAll('.dropdown-menu.show.dropdown-menu-floating').forEach(menu => positionFloatingDropdown(menu));
+    };
+    window.addEventListener('resize', reposition);
+    window.addEventListener('scroll', reposition, true);
+    document.addEventListener('click', event => {
+        if (!event.target.closest('.dropdown-wrapper, .dropdown-toggle, .dropdown-menu')) {
+            closeFloatingDropdowns();
+        }
+    });
+}
+
+function initColumnToggler(tableSelector, storageKey) {
+    const table = document.querySelector(tableSelector);
+    const container = document.getElementById('columnToggleDropdown');
+    if (!table || !container) return;
+    let hiddenColumns = [];
+    try {
+        const saved = JSON.parse(localStorage.getItem(storageKey) || '[]');
+        if (Array.isArray(saved)) hiddenColumns = saved.filter(Number.isInteger);
+    } catch (_) { /* Corrupt or unavailable storage must not disable table controls. */ }
+    const hidden = new Set(hiddenColumns);
+    container.innerHTML = '<div class="dropdown-header">显示/隐藏列</div>';
+
+    table.querySelectorAll('thead th').forEach((header, index) => {
+        const title = header.innerText.trim();
+        if (!title || title === '操作' || header.querySelector('input')) return;
+        const setVisible = visible => {
+            header.style.display = visible ? '' : 'none';
+            table.querySelectorAll(`tbody tr td:nth-child(${index + 1})`).forEach(cell => {
+                cell.style.display = visible ? '' : 'none';
+            });
+        };
+        const item = document.createElement('label');
+        item.className = 'dropdown-item';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = !hidden.has(index);
+        const label = document.createElement('span');
+        label.textContent = title;
+        item.appendChild(checkbox);
+        item.appendChild(label);
+        setVisible(checkbox.checked);
+        checkbox.addEventListener('change', () => {
+            setVisible(checkbox.checked);
+            if (checkbox.checked) hidden.delete(index);
+            else hidden.add(index);
+            try { localStorage.setItem(storageKey, JSON.stringify([...hidden])); }
+            catch (_) { /* Keep the current page usable if saving preferences is blocked. */ }
+        });
+        container.appendChild(item);
+    });
+}
+
+function changePerPage(value) {
+    const url = new URL(window.location.href);
+    url.searchParams.set('per_page', value);
+    url.searchParams.set('page', 1);
+    window.location.href = url.toString();
+}
+
 // 页面加载完成后执行
 document.addEventListener('DOMContentLoaded', function () {
-    mountFloatingDropdownsToBody();
+    initFloatingDropdowns();
 
     // 检查认证状态
     checkAuthStatus();
@@ -1289,10 +1301,160 @@ async function handleSingleImport(event) {
     }
 }
 
+function prepareImportStreamUi(initialStage) {
+    const ui = {
+        progressContainer: document.getElementById('batchProgressContainer'),
+        progressBar: document.getElementById('batchProgressBar'),
+        progressStage: document.getElementById('batchProgressStage'),
+        progressPercent: document.getElementById('batchProgressPercent'),
+        successCountEl: document.getElementById('batchSuccessCount'),
+        failedCountEl: document.getElementById('batchFailedCount'),
+        resultsContainer: document.getElementById('batchResultsContainer'),
+        resultsDiv: document.getElementById('batchResults'),
+        finalSummaryEl: document.getElementById('batchFinalSummary'),
+    };
+
+    ui.progressContainer.style.display = 'block';
+    ui.resultsContainer.style.display = 'none';
+    ui.progressBar.style.width = '0%';
+    ui.progressStage.textContent = initialStage;
+    ui.progressPercent.textContent = '0%';
+    ui.successCountEl.textContent = '0';
+    ui.failedCountEl.textContent = '0';
+    ui.finalSummaryEl.textContent = '';
+    ui.resultsDiv.innerHTML = '<table class="data-table"><thead><tr><th>邮箱</th><th>状态</th><th>消息</th></tr></thead><tbody id="batchResultsBody"></tbody></table>';
+    ui.resultsBody = document.getElementById('batchResultsBody');
+    return ui;
+}
+
+function renderImportStreamEvent(data, ui, onFinish) {
+    if (data.type === 'start') {
+        ui.progressStage.textContent = `开始导入 (共 ${data.total} 条)...`;
+        ui.progressBar.style.width = '5%';
+        ui.progressPercent.textContent = '5%';
+    } else if (data.type === 'progress') {
+        const percent = Math.round((data.current / data.total) * 100);
+        ui.progressBar.style.width = `${percent}%`;
+        ui.progressPercent.textContent = `${percent}%`;
+        ui.progressStage.textContent = `正在导入 ${data.current}/${data.total}...`;
+        ui.successCountEl.textContent = data.success_count;
+        ui.failedCountEl.textContent = data.failed_count;
+
+        if (data.last_result) {
+            ui.resultsContainer.style.display = 'block';
+            const res = data.last_result;
+            const statusClass = res.success ? 'text-success' : 'text-danger';
+            const statusText = res.success ? '成功' : '失败';
+            const row = document.createElement('tr');
+            row.innerHTML = `
+                <td>${escapeHtml(res.email)}</td>
+                <td class="${statusClass}">${escapeHtml(statusText)}</td>
+                <td>${escapeHtml(res.success ? (res.message || '导入成功') : res.error)}</td>
+            `;
+            ui.resultsBody.insertBefore(row, ui.resultsBody.firstChild);
+        }
+    } else if (data.type === 'finish') {
+        ui.progressStage.textContent = '导入完成';
+        ui.progressBar.style.width = '100%';
+        ui.progressPercent.textContent = '100%';
+        ui.finalSummaryEl.textContent = `总数: ${data.total} | 成功: ${data.success_count} | 失败: ${data.failed_count}`;
+        onFinish(data);
+    } else if (data.type === 'error') {
+        ui.progressStage.textContent = '导入失败';
+        showToast(getFriendlyAdminErrorMessage(data.error || '导入失败', 0, 'import'), 'error');
+    }
+}
+
+async function consumeImportNdjsonStream(response, onEvent) {
+    if (!response.body || typeof response.body.getReader !== 'function') {
+        throw new Error('导入响应不完整，未返回进度数据；请先检查账号列表再重试');
+    }
+
+    let reader;
+    try {
+        reader = response.body.getReader();
+    } catch (_) {
+        throw new Error('导入响应无法读取进度数据；请先检查账号列表再重试');
+    }
+
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let terminalType = '';
+
+    const processLine = (line) => {
+        const trimmed = String(line || '').trim();
+        if (!trimmed || terminalType) return;
+
+        let data;
+        try {
+            data = JSON.parse(trimmed);
+        } catch (_) {
+            throw new Error('导入进度数据格式异常，无法确认完成状态；请先检查账号列表再重试');
+        }
+
+        if (!data || typeof data !== 'object') {
+            throw new Error('导入进度数据格式异常，无法确认完成状态；请先检查账号列表再重试');
+        }
+
+        onEvent(data);
+        if (data.type === 'finish' || data.type === 'error') {
+            terminalType = data.type;
+        }
+    };
+
+    const processCompleteLines = () => {
+        const lines = buffer.split('\n');
+        buffer = lines.pop() || '';
+        for (const line of lines) processLine(line);
+    };
+
+    try {
+        while (!terminalType) {
+            let chunk;
+            try {
+                chunk = await reader.read();
+            } catch (_) {
+                throw new Error('导入进度读取中断，未收到完成状态；请先检查账号列表再重试');
+            }
+
+            if (chunk.done) {
+                buffer += decoder.decode();
+                processCompleteLines();
+                if (buffer.trim()) processLine(buffer);
+                break;
+            }
+
+            buffer += decoder.decode(chunk.value, { stream: true });
+            processCompleteLines();
+        }
+    } finally {
+        if (typeof reader.releaseLock === 'function') reader.releaseLock();
+    }
+
+    if (!terminalType) {
+        throw new Error('导入进度提前结束，未收到完成状态；请先检查账号列表再重试');
+    }
+    return terminalType;
+}
+
+async function getImportResponseError(response) {
+    const rawBody = await response.text();
+    let rawError = '请求失败';
+    if (rawBody) {
+        try {
+            const errData = JSON.parse(rawBody);
+            rawError = errData?.error ?? errData?.detail ?? errData?.message ?? errData?.reason ?? rawBody;
+        } catch (_) {
+            rawError = rawBody;
+        }
+    }
+    return getFriendlyAdminErrorMessage(rawError, response.status, 'import');
+}
+
 async function handleBatchImport(event) {
     event.preventDefault();
     const form = event.target;
-    const batchContent = (form.batchContent && form.batchContent.value ? form.batchContent.value.trim() : "");
+    const batchContent = (form.batchContent && form.batchContent.value ? form.batchContent.value.trim() : '');
     const submitButton = form.querySelector('button[type="submit"]');
 
     if (!batchContent) {
@@ -1300,28 +1462,7 @@ async function handleBatchImport(event) {
         return;
     }
 
-    // UI 元素
-    const progressContainer = document.getElementById('batchProgressContainer');
-    const progressBar = document.getElementById('batchProgressBar');
-    const progressStage = document.getElementById('batchProgressStage');
-    const progressPercent = document.getElementById('batchProgressPercent');
-    const successCountEl = document.getElementById('batchSuccessCount');
-    const failedCountEl = document.getElementById('batchFailedCount');
-    const resultsContainer = document.getElementById('batchResultsContainer');
-    const resultsDiv = document.getElementById('batchResults');
-    const finalSummaryEl = document.getElementById('batchFinalSummary');
-
-    // 重置 UI
-    progressContainer.style.display = 'block';
-    resultsContainer.style.display = 'none';
-    progressBar.style.width = '0%';
-    progressStage.textContent = '准备导入...';
-    progressPercent.textContent = '0%';
-    successCountEl.textContent = '0';
-    failedCountEl.textContent = '0';
-    resultsDiv.innerHTML = '<table class="data-table"><thead><tr><th>邮箱</th><th>状态</th><th>消息</th></tr></thead><tbody id="batchResultsBody"></tbody></table>';
-    const resultsBody = document.getElementById('batchResultsBody');
-
+    const ui = prepareImportStreamUi('准备导入...');
     submitButton.disabled = true;
     submitButton.textContent = '导入中...';
     let shouldResetBatchForm = false;
@@ -1329,115 +1470,25 @@ async function handleBatchImport(event) {
     try {
         const response = await fetch('/admin/teams/import', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                import_type: 'batch',
-                content: batchContent,
-                pool_type: getCurrentPoolType()
-            })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ import_type: 'batch', content: batchContent, pool_type: getCurrentPoolType() })
         });
+        if (!response.ok) throw new Error(await getImportResponseError(response));
 
-        if (!response.ok) {
-            const rawBody = await response.text();
-            let rawError = '请求失败';
-            if (rawBody) {
-                try {
-                    const errData = JSON.parse(rawBody);
-                    rawError = errData?.error ?? errData?.detail ?? errData?.message ?? errData?.reason ?? rawBody;
-                } catch (_) {
-                    rawError = rawBody;
-                }
+        await consumeImportNdjsonStream(response, (data) => renderImportStreamEvent(data, ui, (finish) => {
+            if (finish.failed_count === 0) {
+                shouldResetBatchForm = true;
+                showToast('全部导入成功！', 'success');
+            } else {
+                showToast(`导入完成，成功 ${finish.success_count} 条，失败 ${finish.failed_count} 条`, 'warning');
             }
-            throw new Error(getFriendlyAdminErrorMessage(rawError, response.status, 'import'));
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        const processStreamLine = (line) => {
-            if (!line || !line.trim()) return;
-            try {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith('{')) return;
-                const data = JSON.parse(trimmed);
-
-                if (data.type === 'start') {
-                    progressStage.textContent = `开始导入 (共 ${data.total} 条)...`;
-                    // 给用户即时反馈，避免看起来一直卡在 0%
-                    progressBar.style.width = '5%';
-                    progressPercent.textContent = '5%';
-                } else if (data.type === 'progress') {
-                    const percent = Math.round((data.current / data.total) * 100);
-                    progressBar.style.width = `${percent}%`;
-                    progressPercent.textContent = `${percent}%`;
-                    progressStage.textContent = `正在导入 ${data.current}/${data.total}...`;
-                    successCountEl.textContent = data.success_count;
-                    failedCountEl.textContent = data.failed_count;
-
-                    if (data.last_result) {
-                        resultsContainer.style.display = 'block';
-                        const res = data.last_result;
-                        const statusClass = res.success ? 'text-success' : 'text-danger';
-                        const statusText = res.success ? '成功' : '失败';
-                        const row = document.createElement('tr');
-                        row.innerHTML = `
-                            <td>${escapeHtml(res.email)}</td>
-                            <td class="${statusClass}">${escapeHtml(statusText)}</td>
-                            <td>${escapeHtml(res.success ? (res.message || '导入成功') : res.error)}</td>
-                        `;
-                        resultsBody.insertBefore(row, resultsBody.firstChild);
-                    }
-                } else if (data.type === 'finish') {
-                    progressStage.textContent = '导入完成';
-                    progressBar.style.width = '100%';
-                    progressPercent.textContent = '100%';
-                    finalSummaryEl.textContent = `总数: ${data.total} | 成功: ${data.success_count} | 失败: ${data.failed_count}`;
-
-                    if (data.failed_count === 0) {
-                        shouldResetBatchForm = true;
-                        showToast('全部导入成功！', 'success');
-                    } else {
-                        showToast(`导入完成，成功 ${data.success_count} 条，失败 ${data.failed_count} 条`, 'warning');
-                    }
-
-                    if (data.success_count > 0) {
-                        setTimeout(() => location.reload(), 3000);
-                    }
-                } else if (data.type === 'error') {
-                    showToast(getFriendlyAdminErrorMessage(data.error || '导入失败', 0, 'import'), 'error');
-                }
-            } catch (e) {
-                console.error('解析流数据失败:', e, line);
-            }
-        };
-
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) {
-                // 处理最后一段可能没有 \n 结尾的残余数据
-                if (buffer && buffer.trim()) {
-                    processStreamLine(buffer);
-                }
-                break;
-            }
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-                processStreamLine(line);
-            }
-        }
+            if (finish.success_count > 0) setTimeout(() => location.reload(), 3000);
+        }));
     } catch (error) {
-        showToast(getFriendlyAdminErrorMessage(error.message || '网络错误', 0, 'import'), 'error');
+        ui.progressStage.textContent = '导入进度中断，请检查结果';
+        showToast(getFriendlyAdminErrorMessage(error.message || '无法确认导入结果，请检查账号列表', 0, 'import'), 'error');
     } finally {
-        if (shouldResetBatchForm) {
-            resetBatchImportForm();
-        }
+        if (shouldResetBatchForm) resetBatchImportForm();
         submitButton.disabled = false;
         submitButton.textContent = '批量导入';
     }
@@ -1458,7 +1509,7 @@ async function handleJsonFileImport() {
     try {
         content = await file.text();
         JSON.parse(content);
-    } catch (error) {
+    } catch (_) {
         showToast('JSON 文件格式无效', 'error');
         return;
     }
@@ -1467,135 +1518,27 @@ async function handleJsonFileImport() {
         submitButton.disabled = true;
         submitButton.textContent = 'JSON 导入中...';
     }
-
-    // UI 元素
-    const progressContainer = document.getElementById('batchProgressContainer');
-    const progressBar = document.getElementById('batchProgressBar');
-    const progressStage = document.getElementById('batchProgressStage');
-    const progressPercent = document.getElementById('batchProgressPercent');
-    const successCountEl = document.getElementById('batchSuccessCount');
-    const failedCountEl = document.getElementById('batchFailedCount');
-    const resultsContainer = document.getElementById('batchResultsContainer');
-    const resultsDiv = document.getElementById('batchResults');
-    const finalSummaryEl = document.getElementById('batchFinalSummary');
-
-    // 重置 UI
-    progressContainer.style.display = 'block';
-    resultsContainer.style.display = 'none';
-    progressBar.style.width = '0%';
-    progressStage.textContent = '准备 JSON 导入...';
-    progressPercent.textContent = '0%';
-    successCountEl.textContent = '0';
-    failedCountEl.textContent = '0';
-    resultsDiv.innerHTML = '<table class="data-table"><thead><tr><th>邮箱</th><th>状态</th><th>消息</th></tr></thead><tbody id="batchResultsBody"></tbody></table>';
-    const resultsBody = document.getElementById('batchResultsBody');
+    const ui = prepareImportStreamUi('准备 JSON 导入...');
 
     try {
         const response = await fetch('/admin/teams/import', {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                import_type: 'json',
-                content,
-                pool_type: getCurrentPoolType()
-            })
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ import_type: 'json', content, pool_type: getCurrentPoolType() })
         });
+        if (!response.ok) throw new Error(await getImportResponseError(response));
 
-        if (!response.ok) {
-            const rawBody = await response.text();
-            let rawError = '请求失败';
-            if (rawBody) {
-                try {
-                    const errData = JSON.parse(rawBody);
-                    rawError = errData?.error ?? errData?.detail ?? errData?.message ?? errData?.reason ?? rawBody;
-                } catch (_) {
-                    rawError = rawBody;
-                }
+        await consumeImportNdjsonStream(response, (data) => renderImportStreamEvent(data, ui, (finish) => {
+            if (finish.failed_count === 0) {
+                showToast('全部导入成功！', 'success');
+            } else {
+                showToast(`导入完成，成功 ${finish.success_count} 条，失败 ${finish.failed_count} 条`, 'warning');
             }
-            throw new Error(getFriendlyAdminErrorMessage(rawError, response.status, 'import'));
-        }
-
-        const reader = response.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-
-        const processStreamLine = (line) => {
-            if (!line || !line.trim()) return;
-            try {
-                const trimmed = line.trim();
-                if (!trimmed.startsWith('{')) return;
-                const data = JSON.parse(trimmed);
-
-                if (data.type === 'start') {
-                    progressStage.textContent = `开始导入 (共 ${data.total} 条)...`;
-                    // 让用户看到实时变化，避免看起来一直 0%
-                    progressBar.style.width = '5%';
-                    progressPercent.textContent = '5%';
-                } else if (data.type === 'progress') {
-                    const percent = Math.round((data.current / data.total) * 100);
-                    progressBar.style.width = `${percent}%`;
-                    progressPercent.textContent = `${percent}%`;
-                    progressStage.textContent = `正在导入 ${data.current}/${data.total}...`;
-                    successCountEl.textContent = data.success_count;
-                    failedCountEl.textContent = data.failed_count;
-
-                    if (data.last_result) {
-                        resultsContainer.style.display = 'block';
-                        const res = data.last_result;
-                        const statusClass = res.success ? 'text-success' : 'text-danger';
-                        const statusText = res.success ? '成功' : '失败';
-                        const row = document.createElement('tr');
-                        row.innerHTML = `
-                            <td>${escapeHtml(res.email)}</td>
-                            <td class="${statusClass}">${escapeHtml(statusText)}</td>
-                            <td>${escapeHtml(res.success ? (res.message || '导入成功') : res.error)}</td>
-                        `;
-                        resultsBody.insertBefore(row, resultsBody.firstChild);
-                    }
-                } else if (data.type === 'finish') {
-                    progressStage.textContent = '导入完成';
-                    progressBar.style.width = '100%';
-                    progressPercent.textContent = '100%';
-                    finalSummaryEl.textContent = `总数: ${data.total} | 成功: ${data.success_count} | 失败: ${data.failed_count}`;
-
-                    if (data.failed_count === 0) {
-                        showToast('全部导入成功！', 'success');
-                    } else {
-                        showToast(`导入完成，成功 ${data.success_count} 条，失败 ${data.failed_count} 条`, 'warning');
-                    }
-
-                    if (data.success_count > 0) {
-                        setTimeout(() => location.reload(), 3000);
-                    }
-                } else if (data.type === 'error') {
-                    showToast(getFriendlyAdminErrorMessage(data.error || '导入失败', 0, 'import'), 'error');
-                }
-            } catch (e) {
-                console.error('解析流数据失败:', e, line);
-            }
-        };
-
-        while (true) {
-            const { value, done } = await reader.read();
-            if (done) {
-                if (buffer && buffer.trim()) {
-                    processStreamLine(buffer);
-                }
-                break;
-            }
-
-            buffer += decoder.decode(value, { stream: true });
-            const lines = buffer.split('\n');
-            buffer = lines.pop() || '';
-
-            for (const line of lines) {
-                processStreamLine(line);
-            }
-        }
+            if (finish.success_count > 0) setTimeout(() => location.reload(), 3000);
+        }));
     } catch (error) {
-        showToast(getFriendlyAdminErrorMessage(error.message || '网络错误', 0, 'import'), 'error');
+        ui.progressStage.textContent = '导入进度中断，请检查结果';
+        showToast(getFriendlyAdminErrorMessage(error.message || '无法确认导入结果，请检查账号列表', 0, 'import'), 'error');
     } finally {
         if (submitButton) {
             submitButton.disabled = false;
@@ -1921,13 +1864,21 @@ async function loadModalMemberList(teamId) {
                             <td>${formatDateTime(m.added_at)}</td>
                             <td style="text-align: right;">
                                 ${m.role !== 'account-owner' ? `
-                                    <button onclick='deleteMember(${JSON.stringify(teamId)}, ${JSON.stringify(m.user_id)}, ${JSON.stringify(m.email)}, true)' class="btn btn-sm btn-danger">
+                                    <button type="button" data-member-action="delete" class="btn btn-sm btn-danger">
                                         <i data-lucide="trash-2"></i> 删除
                                     </button>
                                 ` : '<span class="text-muted">不可删除</span>'}
                             </td>
                         </tr>
                     `).join('');
+
+                    const deletableMembers = joinedMembers.filter(m => m.role !== 'account-owner');
+                    joinedTableBody.querySelectorAll('[data-member-action="delete"]').forEach((button, index) => {
+                        const member = deletableMembers[index];
+                        button.addEventListener('click', () => {
+                            deleteMember(teamId, member.user_id, member.email, true);
+                        });
+                    });
                 }
             }
 
@@ -1944,12 +1895,19 @@ async function loadModalMemberList(teamId) {
                             </td>
                             <td>${formatDateTime(m.added_at)}</td>
                             <td style="text-align: right;">
-                                <button onclick='revokeInvite(${JSON.stringify(teamId)}, ${JSON.stringify(m.email)}, true)' class="btn btn-sm btn-warning">
+                                <button type="button" data-member-action="revoke" class="btn btn-sm btn-warning">
                                     <i data-lucide="undo"></i> 撤回
                                 </button>
                             </td>
                         </tr>
                     `).join('');
+
+                    invitedTableBody.querySelectorAll('[data-member-action="revoke"]').forEach((button, index) => {
+                        const member = invitedMembers[index];
+                        button.addEventListener('click', () => {
+                            revokeInvite(teamId, member.email, true);
+                        });
+                    });
                 }
             }
 

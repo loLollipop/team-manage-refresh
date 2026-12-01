@@ -19,6 +19,8 @@ from app.services.warranty import WarrantyService
 from app.routes.admin import generate_welfare_common_code, WelfareCodeGenerateRequest
 from app.utils.time_utils import get_now
 
+_REAL_CREATE_TASK = asyncio.create_task
+
 
 class StubRedemptionService:
     def __init__(self, *, has_warranty=False, pool_type="normal", virtual_welfare_code=False, team_id=None):
@@ -96,7 +98,7 @@ class StubTeamService:
             team.status = "full"
         return {"success": True, "team": team, "error": None}
 
-    async def release_reserved_seat(self, team_id, db_session, pool_type="normal"):
+    async def release_reserved_seat(self, team_id, db_session, pool_type="normal", *, operation_id=None):
         self.released_team_ids.append(team_id)
         team = await db_session.get(Team, team_id)
         if team and team.current_members > 0:
@@ -2145,8 +2147,13 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
 
     @staticmethod
     def _close_coro(coro):
-        coro.close()
-        return None
+        if getattr(getattr(coro, "cr_code", None), "co_qualname", "") in {
+            "RedeemFlowService._background_verify_sync",
+            "NotificationService.check_and_notify_low_stock",
+        }:
+            coro.close()
+            return None
+        return _REAL_CREATE_TASK(coro)
 
     @staticmethod
     async def _noop_async(*args, **kwargs):
@@ -2893,6 +2900,7 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
 
             result = await service.check_warranty_status(
                 session,
+                email="buyer@example.com",
                 code="WARRANTY-CHECK-001",
             )
 
@@ -2909,7 +2917,7 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
             ).scalars().all()
             self.assertEqual(len(stored_records), 1)
 
-    async def test_warranty_reuse_allows_original_email_after_orphan_cleanup(self):
+    async def test_warranty_reuse_rejects_single_sync_miss_and_keeps_history(self):
         async with self.session_factory() as session:
             team = Team(
                 id=51,
@@ -2949,15 +2957,119 @@ class RedeemFlowServiceTests(unittest.IsolatedAsyncioTestCase):
             )
 
             self.assertTrue(result["success"])
-            self.assertTrue(result["can_reuse"])
-            self.assertIn("已自动修复", result["reason"])
+            self.assertFalse(result["can_reuse"])
+            self.assertIn("尚无法确认", result["reason"])
 
             stored_records = (
                 await session.execute(
                     select(RedemptionRecord).where(RedemptionRecord.code == "WARRANTY-GHOST-001")
                 )
             ).scalars().all()
-            self.assertEqual(stored_records, [])
+            self.assertEqual(len(stored_records), 1)
+
+    async def test_warranty_reuse_allows_owner_with_reliable_removed_mapping(self):
+        async with self.session_factory() as session:
+            team = Team(
+                id=52,
+                email="owner-52@example.com",
+                access_token_encrypted="token-52",
+                account_id="acct-52",
+                team_name="Removed Team",
+                current_members=2,
+                max_members=6,
+                status="active",
+                pool_type="normal",
+            )
+            code = RedemptionCode(
+                code="WARRANTY-REMOVED-001",
+                status="used",
+                has_warranty=True,
+                warranty_days=30,
+                used_at=get_now() - timedelta(days=2),
+                warranty_expires_at=get_now() + timedelta(days=28),
+            )
+            record = RedemptionRecord(
+                email="buyer@example.com",
+                code="WARRANTY-REMOVED-001",
+                team_id=52,
+                account_id="acct-52",
+            )
+            mapping = TeamEmailMapping(
+                team_id=52,
+                email="buyer@example.com",
+                status="removed",
+                source="api",
+                missing_sync_count=3,
+            )
+            session.add_all([team, code, record, mapping])
+            await session.commit()
+
+            service = WarrantyService()
+            service.team_service = StubTeamService(
+                sync_results={52: [{"success": True, "member_emails": []}]}
+            )
+
+            result = await service.validate_warranty_reuse(
+                session,
+                "WARRANTY-REMOVED-001",
+                "buyer@example.com",
+            )
+
+            self.assertTrue(result["success"])
+            self.assertTrue(result["can_reuse"])
+            self.assertIn("已确认", result["reason"])
+            stored_records = (
+                await session.execute(
+                    select(RedemptionRecord).where(
+                        RedemptionRecord.code == "WARRANTY-REMOVED-001"
+                    )
+                )
+            ).scalars().all()
+            self.assertEqual(len(stored_records), 1)
+
+    async def test_warranty_reuse_rejects_failed_sync(self):
+        async with self.session_factory() as session:
+            team = Team(
+                id=53,
+                email="owner-53@example.com",
+                access_token_encrypted="token-53",
+                account_id="acct-53",
+                team_name="Unavailable Team",
+                current_members=2,
+                max_members=6,
+                status="active",
+                pool_type="normal",
+            )
+            code = RedemptionCode(
+                code="WARRANTY-SYNC-FAIL-001",
+                status="used",
+                has_warranty=True,
+                warranty_days=30,
+                used_at=get_now() - timedelta(days=2),
+                warranty_expires_at=get_now() + timedelta(days=28),
+            )
+            record = RedemptionRecord(
+                email="buyer@example.com",
+                code="WARRANTY-SYNC-FAIL-001",
+                team_id=53,
+                account_id="acct-53",
+            )
+            session.add_all([team, code, record])
+            await session.commit()
+
+            service = WarrantyService()
+            service.team_service = StubTeamService(
+                sync_results={53: [{"success": False, "member_emails": [], "error": "timeout"}]}
+            )
+            result = await service.validate_warranty_reuse(
+                session,
+                "WARRANTY-SYNC-FAIL-001",
+                "buyer@example.com",
+            )
+
+            self.assertTrue(result["success"])
+            self.assertFalse(result["can_reuse"])
+            self.assertIn("暂时无法核验", result["reason"])
 
     async def test_seat_rolls_back_after_full_error(self):
         await self._seed_basic_data()

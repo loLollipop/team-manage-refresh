@@ -3,6 +3,8 @@ import httpx
 import asyncio
 from typing import Optional, Any, Dict
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+from app.models import Setting
 from app.services.settings import settings_service
 from app.services.redemption import RedemptionService
 from app.services.team import team_service
@@ -17,6 +19,13 @@ class NotificationService:
     def __init__(self):
         self.redemption_service = RedemptionService()
 
+    async def _get_webhook_config(self, db_session: AsyncSession) -> Dict[str, str]:
+        # 一次读取目标和两类凭据，避免混用缓存中的旧目标/旧密钥。
+        result = await db_session.execute(select(Setting.key, Setting.value).where(
+            Setting.key.in_(("webhook_url", "low_stock_threshold", "api_key", "webhook_secret"))
+        ))
+        return dict(result.all())
+
     async def check_and_notify_low_stock(self) -> bool:
         """
         检查库存（车位）并发送通知
@@ -25,13 +34,21 @@ class NotificationService:
         async with AsyncSessionLocal() as db_session:
             try:
                 # 1. 获取配置
-                webhook_url = await settings_service.get_setting(db_session, "webhook_url")
+                config = await self._get_webhook_config(db_session)
+                webhook_url = config.get("webhook_url")
                 if not webhook_url:
                     return False
 
-                threshold_str = await settings_service.get_setting(db_session, "low_stock_threshold", "10")
-                api_key = await settings_service.get_setting(db_session, "api_key")
+                threshold_str = config.get("low_stock_threshold", "10")
+                api_key = config.get("api_key")
+                webhook_secret = config.get("webhook_secret")
                 proxy_config = await settings_service.get_proxy_config(db_session)
+
+                # 旧版本曾把管理员 API Key 原样发给第三方 Webhook。历史上两者
+                # 相同的配置也不能继续外发，避免在升级后继续泄露管理员凭据。
+                if webhook_secret and api_key and webhook_secret == api_key:
+                    logger.error("Webhook 密钥与管理员 API Key 相同，已拒绝发送通知")
+                    return False
 
                 try:
                     threshold = int(threshold_str)
@@ -50,7 +67,7 @@ class NotificationService:
                         webhook_url,
                         available_seats,
                         threshold,
-                        api_key,
+                        webhook_secret,
                         proxy_config.get("proxy") if proxy_config.get("enabled") else None,
                     )
                 
@@ -65,7 +82,7 @@ class NotificationService:
         url: str,
         available_seats: int,
         threshold: int,
-        api_key: Optional[str] = None,
+        webhook_secret: Optional[str] = None,
         proxy: Optional[str] = None,
     ) -> bool:
         """
@@ -80,8 +97,8 @@ class NotificationService:
             }
             
             headers = {}
-            if api_key:
-                headers["X-API-Key"] = api_key
+            if webhook_secret:
+                headers["X-API-Key"] = webhook_secret
                 
             async with httpx.AsyncClient(
                 timeout=10.0,

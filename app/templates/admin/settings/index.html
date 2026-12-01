@@ -98,6 +98,7 @@
         </div>
         <p class="form-help">保存后下次请求生效。切回随机模式仍复用原分配。随机模式下，首次授权或刷新尚未识别邮箱时，先使用默认指纹。</p>
         <p class="form-help">此配置影响本项目的 ChatGPT 和 Token 请求。网络出口默认使用全局代理；在任意 Team 操作区保存或恢复代理，会同步同邮箱全部 Team。Webhook 不使用浏览器指纹。</p>
+        <p class="form-help">浏览器预设不等同于完整浏览器环境，不能保证账号不受限制。遇到限流会等待后再请求；遇到验证页面会暂停至少 30 分钟，请人工检查账号登录状态。</p>
         <button type="submit" class="btn btn-primary">保存指纹配置</button>
     </form>
 </div>
@@ -117,13 +118,13 @@
 
         <div class="form-group">
             <label for="newPassword">新密码</label>
-            <input type="password" id="newPassword" name="new_password" required minlength="6" class="form-control"
-                placeholder="请输入新密码(至少6位)">
+            <input type="password" id="newPassword" name="new_password" required minlength="12" maxlength="1024" class="form-control"
+                placeholder="请输入新密码(至少12位)">
         </div>
 
         <div class="form-group">
             <label for="confirmPassword">确认新密码</label>
-            <input type="password" id="confirmPassword" name="confirm_password" required minlength="6"
+            <input type="password" id="confirmPassword" name="confirm_password" required minlength="12" maxlength="1024"
                 class="form-control" placeholder="请再次输入新密码">
         </div>
 
@@ -424,10 +425,25 @@
         </div>
 
         <div class="form-group">
-            <label for="apiKey">API Key (用于补货对接)</label>
+            <label for="apiKey">管理员 API Key</label>
             <input type="text" id="apiKey" name="api_key" value="{{ api_key or '' }}"
-                placeholder="用于外部程序调用的密钥 (X-API-Key)" class="form-control">
-            <p class="form-help">供第三方通过 Header `X-API-Key` 调用管理员接口。</p>
+                maxlength="1024" placeholder="用于外部程序调用管理员接口的密钥" class="form-control">
+            <button type="button" id="generateApiKey" class="btn btn-secondary btn-sm">生成随机密钥</button>
+            <p class="form-help">新密钥至少32位；点击生成后保存生效，并同步更新外部程序的 X-API-Key。已有短密钥建议轮换。</p>
+        </div>
+
+        <div class="form-group">
+            <label for="webhookSecret">Webhook 专用密钥</label>
+            <input type="password" id="webhookSecret" name="webhook_secret" value=""
+                placeholder="{% if webhook_secret_configured %}已配置；留空保持不变{% else %}可选：用于认证接收 Webhook 的服务{% endif %}"
+                autocomplete="new-password" class="form-control">
+            <p class="form-help">仅用于发送库存预警时的 `X-API-Key`；不会显示已保存的值，也不能与管理员 API Key 相同。</p>
+            {% if webhook_secret_configured %}
+            <label class="checkbox-label" for="clearWebhookSecret">
+                <input type="checkbox" id="clearWebhookSecret" name="clear_webhook_secret">
+                清除已保存的 Webhook 专用密钥（之后不发送认证 Header）
+            </label>
+            {% endif %}
         </div>
 
         <button type="submit" class="btn btn-primary">保存配置</button>
@@ -567,8 +583,8 @@
         const confirmPassword = document.getElementById('confirmPassword').value;
 
         // 验证
-        if (newPassword.length < 6) {
-            showToast('新密码至少6位', 'error');
+        if (newPassword.length < 12) {
+            showToast('新密码至少12位', 'error');
             return;
         }
 
@@ -891,6 +907,12 @@
         }
     });
 
+    document.getElementById('generateApiKey').addEventListener('click', () => {
+        const bytes = crypto.getRandomValues(new Uint8Array(32));
+        document.getElementById('apiKey').value = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+        showToast('随机密钥已生成，保存配置后生效', 'success');
+    });
+
     // Webhook 配置表单
     document.getElementById('webhookForm').addEventListener('submit', async (e) => {
         e.preventDefault();
@@ -898,6 +920,8 @@
         const webhook_url = document.getElementById('webhookUrl').value.trim();
         const low_stock_threshold = parseInt(document.getElementById('lowStockThreshold').value);
         const api_key = document.getElementById('apiKey').value.trim();
+        const webhook_secret = document.getElementById('webhookSecret').value.trim();
+        const clear_webhook_secret = document.getElementById('clearWebhookSecret')?.checked || false;
 
         if (isNaN(low_stock_threshold) || low_stock_threshold < 0) {
             showToast('请输入有效的库存阈值', 'error');
@@ -910,7 +934,13 @@
                 headers: {
                     'Content-Type': 'application/json'
                 },
-                body: JSON.stringify({ webhook_url, low_stock_threshold, api_key })
+                body: JSON.stringify({
+                    webhook_url,
+                    low_stock_threshold,
+                    api_key,
+                    webhook_secret,
+                    clear_webhook_secret
+                })
             });
 
             const data = await response.json();

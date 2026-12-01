@@ -71,7 +71,9 @@ class MigrationCompatibilityTests(unittest.TestCase):
 
 class StartupAndHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_lifespan_fails_before_starting_jobs_when_admin_initialization_returns_false(self):
-        with patch("app.main.init_db", new=AsyncMock()), patch(
+        with patch.object(main.settings, "session_secret_key", "s" * 32), patch(
+            "app.main.init_db", new=AsyncMock()
+        ), patch(
             "app.db_migrations.run_auto_migration"
         ), patch("app.main.AsyncSessionLocal", return_value=_AsyncContext()), patch.object(
             main.auth_service, "initialize_admin_password", new=AsyncMock(return_value=False)
@@ -95,15 +97,15 @@ class StartupAndHealthTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_key_warnings_use_effective_session_and_encryption_keys(self):
         default_key = "your-secret-key-here-change-in-production"
         for session_key, encryption_key, expected in [
-            ("separate-session", "separate-encryption", []),
-            ("", "separate-encryption", ["SESSION_SECRET_KEY"]),
-            ("separate-session", "", ["ENCRYPTION_KEY"]),
+            ("s" * 32, "e" * 32, []),
+            ("", "e" * 32, ["SESSION_SECRET_KEY"]),
+            ("s" * 32, "", ["ENCRYPTION_KEY"]),
         ]:
             with self.subTest(session_key=session_key, encryption_key=encryption_key):
                 with patch.object(main.settings, "secret_key", default_key), patch.object(
                     main.settings, "session_secret_key", session_key
                 ), patch.object(main.settings, "encryption_key", encryption_key), patch.object(
-                    main.settings, "admin_password", "configured-password"
+                    main.settings, "debug", True
                 ), patch.object(main.settings, "session_cookie_secure", True), patch(
                     "app.main.init_db", new=AsyncMock(side_effect=RuntimeError("stop before database"))
                 ), patch("app.main.logger") as logger:
@@ -116,8 +118,51 @@ class StartupAndHealthTests(unittest.IsolatedAsyncioTestCase):
                 for message, variable in zip(warnings, expected):
                     self.assertIn(variable, message)
 
+    async def test_lifespan_rejects_short_session_secret_in_production(self):
+        with patch.object(main.settings, "debug", False), patch.object(
+            main.settings, "session_secret_key", "too-short"
+        ), patch.object(main.settings, "secret_key", "fallback"), patch(
+            "app.main.init_db", new=AsyncMock()
+        ) as init_db:
+            with self.assertRaisesRegex(RuntimeError, "SESSION_SECRET_KEY"):
+                async with main.lifespan(main.app):
+                    pass
+
+        init_db.assert_not_awaited()
+
+    async def test_lifespan_allows_short_session_secret_in_debug_with_warning(self):
+        with patch.object(main.settings, "debug", True), patch.object(
+            main.settings, "session_secret_key", "too-short"
+        ), patch.object(main.settings, "secret_key", "fallback"), patch.object(
+            main.settings, "encryption_key", "encryption-key-for-tests"
+        ), patch.object(main.settings, "session_cookie_secure", True), patch(
+            "app.main.init_db", new=AsyncMock(side_effect=RuntimeError("stop before database"))
+        ), patch("app.main.logger") as logger:
+            with self.assertRaises(RuntimeError):
+                async with main.lifespan(main.app):
+                    pass
+
+        self.assertIn("DEBUG=True", logger.warning.call_args.args[0])
+
+    async def test_lifespan_rejects_existing_admin123_hash_with_local_reset_guidance(self):
+        default_password_hash = main.auth_service.hash_password("admin123")
+        with patch.object(main.settings, "session_secret_key", "s" * 32), patch(
+            "app.main.init_db", new=AsyncMock()
+        ), patch("app.db_migrations.run_auto_migration"), patch(
+            "app.main.AsyncSessionLocal", return_value=_AsyncContext()
+        ), patch.object(
+            main.auth_service, "initialize_admin_password", new=AsyncMock(return_value=True)
+        ), patch.object(
+            main.auth_service, "get_admin_password_hash", new=AsyncMock(return_value=default_password_hash)
+        ):
+            with self.assertRaisesRegex(RuntimeError, "reset_admin_password.py") as raised:
+                async with main.lifespan(main.app):
+                    pass
+
+        self.assertIn("旧默认值 admin123", str(raised.exception.__cause__))
+
     async def test_lifespan_fails_fast_when_database_initialization_fails(self):
-        with patch(
+        with patch.object(main.settings, "session_secret_key", "s" * 32), patch(
             "app.main.init_db",
             new=AsyncMock(side_effect=RuntimeError("database unavailable")),
         ):

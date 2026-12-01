@@ -1,18 +1,5 @@
 // 用户兑换页面JavaScript
 
-// HTML转义函数 - 防止XSS攻击
-function escapeHtml(unsafe) {
-    if (unsafe === null || unsafe === undefined) {
-        return '';
-    }
-    return String(unsafe)
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;")
-        .replace(/'/g, "&#039;");
-}
-
 // 全局变量
 let currentEmail = '';
 let currentCode = '';
@@ -45,17 +32,8 @@ function showToast(message, type = 'info') {
 }
 
 
-function escapeForHtml(text) {
-    return String(text || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#039;');
-}
-
 function renderMarkdownSafe(markdownText) {
-    const escaped = escapeForHtml(markdownText || '');
+    const escaped = escapeHtml(markdownText || '');
     const lines = escaped.split(/\r?\n/);
     let html = '';
     let inList = false;
@@ -109,64 +87,6 @@ function renderMarkdownSafe(markdownText) {
     return html || '<p>暂无公告内容</p>';
 }
 
-function extractErrorText(payload) {
-    if (payload === null || payload === undefined) return '';
-    if (typeof payload === 'string') return payload;
-
-    if (Array.isArray(payload)) {
-        return payload
-            .map(item => {
-                if (!item) return '';
-                if (typeof item === 'string') return item;
-                if (item.msg) return String(item.msg);
-                if (item.detail !== undefined) return extractErrorText(item.detail);
-                try {
-                    return JSON.stringify(item);
-                } catch (_) {
-                    return String(item);
-                }
-            })
-            .filter(Boolean)
-            .join('；');
-    }
-
-    if (typeof payload === 'object') {
-        if (payload.detail !== undefined) return extractErrorText(payload.detail);
-        if (payload.error !== undefined) return extractErrorText(payload.error);
-        if (payload.message !== undefined) return extractErrorText(payload.message);
-        if (payload.msg !== undefined) return extractErrorText(payload.msg);
-        if (payload.reason !== undefined) return extractErrorText(payload.reason);
-        try {
-            return JSON.stringify(payload);
-        } catch (_) {
-            return String(payload);
-        }
-    }
-
-    return String(payload);
-}
-
-function normalizeRawErrorMessage(rawMessage) {
-    let message = extractErrorText(rawMessage).trim();
-    if (!message) return '';
-
-    for (let i = 0; i < 2; i++) {
-        const trimmed = message.trim();
-        if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) break;
-
-        try {
-            const parsed = JSON.parse(trimmed);
-            const extracted = extractErrorText(parsed).trim();
-            if (!extracted || extracted === trimmed) break;
-            message = extracted;
-        } catch (_) {
-            break;
-        }
-    }
-
-    return message.replace(/\s+/g, ' ').trim();
-}
-
 function isTechnicalLogMessage(message) {
     const normalized = String(message || '').trim();
     if (!normalized) return false;
@@ -199,6 +119,11 @@ function getFriendlyRedeemErrorMessage(rawMessage, statusCode = 0) {
     const message = normalizeRawErrorMessage(rawMessage);
     const lower = message.toLowerCase();
     const includesAny = (...keywords) => keywords.some(keyword => lower.includes(String(keyword).toLowerCase()));
+
+    // 保留远端未知/已确认但保存失败的核对提示，不能被通用 409/500 改写成重试邀请。
+    if (includesAny('邀请结果尚未确认', '邀请已确认', '本地兑换记录待人工核对')) {
+        return message;
+    }
 
     if (includesAny('兑换失败次数过多')) {
         const marker = '最后报错:';
@@ -310,8 +235,8 @@ function getFriendlyWarrantyErrorMessage(rawMessage, statusCode = 0) {
     const lower = message.toLowerCase();
     const includesAny = (...keywords) => keywords.some(keyword => lower.includes(String(keyword).toLowerCase()));
 
-    if (includesAny('必须提供邮箱或兑换码')) {
-        return '请输入兑换码或邮箱后再查询';
+    if (includesAny('必须提供邮箱或兑换码', '必须同时提供邮箱和兑换码')) {
+        return '请同时输入原兑换邮箱和兑换码后再查询';
     }
 
     if (includesAny('查询太频繁')) {
@@ -331,7 +256,7 @@ function getFriendlyWarrantyErrorMessage(rawMessage, statusCode = 0) {
     }
 
     if (includesAny('未找到兑换记录', '未找到相关记录')) {
-        return '未找到相关记录，请确认邮箱或兑换码是否正确';
+        return '未找到相关记录，请确认邮箱和兑换码是否匹配';
     }
 
     if (includesAny('质保已过期')) {
@@ -995,21 +920,16 @@ function formatDate(dateString) {
 async function checkWarranty() {
     if (isCheckingWarranty) return;
 
-    const warrantyInput = document.getElementById('warrantyInput');
-    const input = warrantyInput ? warrantyInput.value.trim() : '';
+    const warrantyEmail = document.getElementById('warrantyEmail');
+    const warrantyCode = document.getElementById('warrantyCode');
+    const email = warrantyEmail ? warrantyEmail.value.trim() : '';
+    const code = warrantyCode ? warrantyCode.value.trim() : '';
 
-    if (!input) {
-        showToast('请输入原兑换码或邮箱进行查询', 'error');
-        if (warrantyInput) warrantyInput.focus();
+    if (!email || !code) {
+        showToast('请输入原兑换邮箱和兑换码进行查询', 'error');
+        if (!email && warrantyEmail) warrantyEmail.focus();
+        else if (warrantyCode) warrantyCode.focus();
         return;
-    }
-
-    let email = null;
-    let code = null;
-    if (input.includes('@')) {
-        email = input;
-    } else {
-        code = input;
     }
 
     const checkBtn = document.getElementById('checkWarrantyBtn');
@@ -1029,8 +949,8 @@ async function checkWarranty() {
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-                email: email || null,
-                code: code || null
+                email,
+                code
             })
         });
 
@@ -1454,10 +1374,10 @@ async function enableUserDeviceAuth(teamId, code, email, btn) {
 
 // 从成功页面跳转到质保查询
 async function goToWarrantyFromSuccess() {
-    const warrantyInput = document.getElementById('warrantyInput');
-    if (warrantyInput) {
-        warrantyInput.value = currentEmail || currentCode || '';
-    }
+    const warrantyEmail = document.getElementById('warrantyEmail');
+    const warrantyCode = document.getElementById('warrantyCode');
+    if (warrantyEmail) warrantyEmail.value = currentEmail || '';
+    if (warrantyCode) warrantyCode.value = currentCode || '';
 
     showStep(1);
     switchTopTab('warranty');

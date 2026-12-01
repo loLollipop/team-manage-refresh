@@ -12,7 +12,7 @@ from sqlalchemy import select, update, delete, func, or_, case
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import Team, TeamAccount, RedemptionCode, TeamEmailMapping
+from app.models import Team, TeamAccount, RedemptionCode, TeamEmailMapping, RedemptionAttempt
 from app.services.chatgpt import ChatGPTService
 from app.services.encryption import encryption_service
 from app.services.team_proxy import (
@@ -205,30 +205,44 @@ class TeamService:
         self,
         team_id: int,
         db_session: AsyncSession,
-        pool_type: str = "normal"
+        pool_type: str = "normal",
+        *,
+        operation_id: Optional[str] = None,
     ) -> None:
-        """释放一次已预留的席位，并回写 Team 状态。"""
-        team = await db_session.get(Team, team_id)
-        if not team or team.pool_type != pool_type:
-            return
-
-        if team.current_members > 0:
-            team.current_members -= 1
-
-        if team.current_members >= team.max_members:
-            team.status = "full"
-        elif team.expires_at and team.expires_at < get_now():
-            team.status = "expired"
-        else:
-            team.status = "active"
+        """释放已预留席位；预留后若同步过，保留人数至下一次完整同步。"""
+        remaining = case((Team.current_members > 0, Team.current_members - 1), else_=0)
+        if operation_id:
+            reserved_at = await db_session.scalar(select(RedemptionAttempt.created_at).where(
+                RedemptionAttempt.id == operation_id, RedemptionAttempt.team_id == team_id,
+            ))
+            if reserved_at is None:
+                return
+            # 同步可能已按邮箱去重，原预留不再是独立的 +1，不能盲减。
+            remaining = case((Team.last_sync >= reserved_at, Team.current_members), else_=remaining)
+        await db_session.execute(
+            update(Team).where(Team.id == team_id, Team.pool_type == pool_type).values(
+                current_members=remaining,
+                status=case(
+                    (Team.status.in_(("banned", "error", "expired")), Team.status),
+                    (Team.expires_at < get_now(), "expired"),
+                    (remaining >= Team.max_members, "full"),
+                    else_="active",
+                ),
+            )
+        )
 
     async def _handle_api_error(self, result: Dict[str, Any], team: Team, db_session: AsyncSession) -> bool:
         """
         检查结果是否表示账号被封禁、Token 失效或 Team 已满,如果是则更新状态
         
         Returns:
-            bool: 是否已处理致命错误
+            bool: 是否应停止本轮操作（包含临时冷却）
         """
+        if result.get("temporary") or result.get("status_code") in (429, 503):
+            # 限流/验证页/网络故障不能证明账号失效，保留凭据、状态和错误计数。
+            team._upstream_temporary_error = dict(result)
+            logger.info("Team %s 上游暂时不可用，停止本轮操作", team.id)
+            return True
         error_code = result.get("error_code")
         error_msg = str(result.get("error", "")).lower()
         
@@ -438,17 +452,44 @@ class TeamService:
         team: Team,
         observed_member_count: int,
         db_session: AsyncSession,
+        *,
+        observed_emails: Optional[set[str]] = None,
+        preserve_unavailable: bool = False,
     ) -> int:
-        """将远端同步人数与本地仍活跃占位合并，避免短暂同步延迟把人数回写变小。"""
+        """按邮箱合并远端、本地映射和未决邀请，保留尚未被远端覆盖的席位。"""
         await db_session.flush()
-        active_mapping_count = await self._get_active_mapping_count(team.id, db_session)
-        observed_count = int(observed_member_count or 0)
-        effective_members = max(observed_count, active_mapping_count)
-        if team.max_members and team.max_members > 0:
-            effective_members = min(effective_members, team.max_members)
+        # SQLite 不支持行锁；先取得写锁，确保读取占位与回写人数之间没有新预留插入。
+        await db_session.execute(
+            update(Team).where(Team.id == team.id).values(current_members=Team.current_members)
+        )
+        active_emails = set(await db_session.scalars(
+            select(TeamEmailMapping.email).where(
+                TeamEmailMapping.team_id == team.id,
+                TeamEmailMapping.status.in_(ACTIVE_TEAM_EMAIL_STATUSES),
+            )
+        ))
+        pending_emails = set(await db_session.scalars(
+            select(RedemptionAttempt.email).where(RedemptionAttempt.team_id == team.id)
+        ))
+        normalize = lambda emails: {
+            normalized for email in emails
+            if (normalized := self._normalize_member_email(email))
+        }
+        active_emails, pending_emails = normalize(active_emails), normalize(pending_emails)
+        observed_count = max(int(observed_member_count or 0), 0)
+        if observed_emails is None:
+            # 兼容只有计数的调用；无身份信息时不能假定未知邀请已包含在远端人数中。
+            effective_members = max(observed_count, len(active_emails)) + len(pending_emails - active_emails)
+        else:
+            remote_emails = normalize(observed_emails)
+            effective_members = max(observed_count, len(remote_emails)) + len(
+                (active_emails | pending_emails) - remote_emails
+            )
 
         team.current_members = effective_members
-        if team.expires_at and team.expires_at < get_now():
+        if preserve_unavailable and team.status in {"banned", "error", "expired"}:
+            pass
+        elif team.expires_at and team.expires_at < get_now():
             team.status = "expired"
         elif team.current_members >= team.max_members:
             team.status = "full"
@@ -640,6 +681,9 @@ class TeamService:
         Returns:
             有效的 AT Token, 刷新失败返回 None
         """
+        # 本次刷新结果随 ORM 对象返回给调用方，不持久化。不能用冷却是否
+        # 仍有效判断失败原因：Retry-After=0 或很短的等待可能已结束。
+        team._upstream_temporary_error = None
         current_valid_token: Optional[str] = None
         access_token: Optional[str] = None
 
@@ -661,46 +705,76 @@ class TeamService:
             logger.error(f"解密或验证 Token 失败: {e}")
             access_token = None  # 可能是解密失败，强制走刷新流程
 
+        # 刷新端点可能在错误的浏览器会话中返回另一个账号的 token。任何持久化
+        # 前都必须确认新的 AT 可用且身份仍属于这个 Team；否则既不能返回它，也
+        # 不能把它（或随它轮换的 RT/ST/ID）保存下来。
+        def refreshed_identity_matches(new_at: Optional[str], new_id_token: Optional[str]) -> bool:
+            if not new_at or not self.jwt_parser.decode_token(new_at):
+                return False
+            if self.jwt_parser.is_token_expired(new_at):
+                return False
+
+            expected_email = self._normalize_member_email(team.email)
+            at_email = self._normalize_member_email(self.jwt_parser.extract_email(new_at))
+            id_email = self._normalize_member_email(
+                self.jwt_parser.extract_email(new_id_token) if new_id_token else None
+            )
+            # AT 不一定含有 profile.email；此时允许已验证同一邮箱的 ID token
+            # 补充身份。但任何一个明确给出的不同邮箱都必须拒绝。
+            supplied_emails = {email for email in (at_email, id_email) if email}
+            if not supplied_emails or not expected_email or supplied_emails != {expected_email}:
+                logger.warning(
+                    "Team %s 刷新结果身份不匹配或无法验证（expected=%s, AT=%s, ID=%s）",
+                    team.id, expected_email, at_email, id_email,
+                )
+                return False
+            return True
+
         # 3. 优先使用 refresh_token 刷新（无 ST 场景更稳定）
         if team.refresh_token_encrypted:
             # 自动补齐 client_id（优先 Token claim，其次系统设置）
-            if not team.client_id:
+            refresh_client_id = team.client_id
+            if not refresh_client_id:
                 try:
                     current_at = encryption_service.decrypt_token(team.access_token_encrypted)
                     token_client_id = self.jwt_parser.extract_client_id(current_at)
                     if token_client_id:
-                        team.client_id = token_client_id
+                        refresh_client_id = token_client_id
                         logger.info(f"Team {team.id} 从 AT 自动提取到 client_id")
                 except Exception:
                     pass
 
-                if not team.client_id:
+                if not refresh_client_id:
                     from app.services.settings import settings_service
                     fallback_client_id = await settings_service.get_setting(db_session, "token_refresh_client_id", "")
                     if fallback_client_id:
-                        team.client_id = fallback_client_id.strip()
+                        refresh_client_id = fallback_client_id.strip()
                         logger.info(f"Team {team.id} 使用系统设置中的默认 client_id")
 
-            if not team.client_id:
+            if not refresh_client_id:
                 logger.warning(f"Team {team.id} 存在 refresh_token 但缺少 client_id，跳过 RT 刷新")
             else:
                 refresh_token = encryption_service.decrypt_token(team.refresh_token_encrypted)
                 refresh_result = await self.chatgpt_service.refresh_access_token_with_refresh_token(
-                    refresh_token, team.client_id, db_session, identifier=team.email, team_id=team.id
+                    refresh_token, refresh_client_id, db_session, identifier=team.email, team_id=team.id
                 )
                 if refresh_result["success"]:
-                    new_at = refresh_result["access_token"]
+                    new_at = refresh_result.get("access_token")
                     new_id_token = refresh_result.get("id_token")
                     new_rt = refresh_result.get("refresh_token")
-                    logger.info(f"Team {team.id} 通过 refresh_token 成功刷新 AT")
-                    team.access_token_encrypted = encryption_service.encrypt_token(new_at)
-                    if new_id_token:
-                        team.id_token_encrypted = encryption_service.encrypt_token(new_id_token)
-                    if new_rt:
-                        team.refresh_token_encrypted = encryption_service.encrypt_token(new_rt)
-                    # 成功刷新，重置错误状态
-                    await self._reset_error_status(team, db_session)
-                    return new_at
+                    if refreshed_identity_matches(new_at, new_id_token):
+                        logger.info(f"Team {team.id} 通过 refresh_token 成功刷新 AT")
+                        if not team.client_id:
+                            team.client_id = refresh_client_id
+                        team.access_token_encrypted = encryption_service.encrypt_token(new_at)
+                        if new_id_token:
+                            team.id_token_encrypted = encryption_service.encrypt_token(new_id_token)
+                        if new_rt:
+                            team.refresh_token_encrypted = encryption_service.encrypt_token(new_rt)
+                        # 成功刷新，重置错误状态
+                        await self._reset_error_status(team, db_session)
+                        return new_at
+                    logger.warning(f"Team {team.id} 忽略 refresh_token 返回的无效或异账号凭据")
                 else:
                     # 检查是否为致命错误 (如 account_deactivated)
                     if await self._handle_api_error(refresh_result, team, db_session):
@@ -713,22 +787,24 @@ class TeamService:
                 session_token, db_session, account_id=team.account_id, identifier=team.email, team_id=team.id
             )
             if refresh_result["success"]:
-                new_at = refresh_result["access_token"]
+                new_at = refresh_result.get("access_token")
                 new_st = refresh_result.get("session_token")
                 new_id_token = refresh_result.get("id_token")
-                logger.info(f"Team {team.id} 通过 session_token 成功刷新 AT")
-                team.access_token_encrypted = encryption_service.encrypt_token(new_at)
-                if new_id_token:
-                    team.id_token_encrypted = encryption_service.encrypt_token(new_id_token)
+                if refreshed_identity_matches(new_at, new_id_token):
+                    logger.info(f"Team {team.id} 通过 session_token 成功刷新 AT")
+                    team.access_token_encrypted = encryption_service.encrypt_token(new_at)
+                    if new_id_token:
+                        team.id_token_encrypted = encryption_service.encrypt_token(new_id_token)
 
-                # 如果返回了新的 session_token,予以更新
-                if new_st and new_st != session_token:
-                    logger.info(f"Team {team.id} Session Token 已更新")
-                    team.session_token_encrypted = encryption_service.encrypt_token(new_st)
+                    # 如果返回了新的 session_token,予以更新
+                    if new_st and new_st != session_token:
+                        logger.info(f"Team {team.id} Session Token 已更新")
+                        team.session_token_encrypted = encryption_service.encrypt_token(new_st)
 
-                # 成功刷新，重置错误状态
-                await self._reset_error_status(team, db_session)
-                return new_at
+                    # 成功刷新，重置错误状态
+                    await self._reset_error_status(team, db_session)
+                    return new_at
+                logger.warning(f"Team {team.id} 忽略 session_token 返回的无效或异账号凭据")
             else:
                 # 检查是否为致命错误 (如 token_invalidated)
                 if await self._handle_api_error(refresh_result, team, db_session):
@@ -1459,6 +1535,118 @@ class TeamService:
             logger.exception("获取 Team 信息失败")
             return {"success": False, "error": "获取 Team 信息失败，请稍后重试"}
 
+    def _group_team_import_candidates(
+        self,
+        items: List[Dict[str, Optional[str]]],
+        *,
+        access_token_key: str,
+    ) -> Dict[Any, List[Dict[str, Optional[str]]]]:
+        """按邮箱组织候选凭据，并仅移除完全相同的导入项。
+
+        文本与 JSON 导入都必须沿用这个规则：一封邮箱只在某个候选成功时
+        计一次，前一个失效时才继续尝试后一个；无邮箱的 RT/ST 不能丢弃。
+        """
+        import_groups: Dict[Any, List[Dict[str, Optional[str]]]] = {}
+        seen_items = set()
+        for item in items:
+            access_token = item.get(access_token_key)
+            email = item.get("email")
+            if not email and access_token:
+                try:
+                    email = self.jwt_parser.extract_email(access_token)
+                    if email:
+                        item["email"] = email
+                except Exception:
+                    pass
+
+            normalized_email = self._normalize_member_email(email)
+            account_id = self._normalize_account_id(item.get("account_id"))
+            item_key = (
+                normalized_email, account_id, access_token, item.get("id_token"),
+                item.get("refresh_token"), item.get("session_token"), item.get("client_id"),
+            )
+            if item_key in seen_items:
+                continue
+            seen_items.add(item_key)
+
+            # import_team_single 可一次导入该邮箱的所有活跃 Team，故 account_id
+            # 不能作为分组键。无邮箱的行则保持彼此独立，避免拼接跨行凭据。
+            group_key = ("email", normalized_email) if normalized_email else ("credentials", item_key)
+            import_groups.setdefault(group_key, []).append(item)
+        return import_groups
+
+    @staticmethod
+    def _batch_import_progress(
+        result: Dict[str, Any], data: Dict[str, Optional[str]],
+    ) -> Dict[str, Any]:
+        """为文本和 JSON 流式导入生成一致的结果项。"""
+        return {
+            "email": result.get("email") or data.get("email") or "未知",
+            "account_id": data.get("account_id", "未指定"),
+            "success": result["success"],
+            "team_id": result["team_id"],
+            "message": result["message"],
+            "error": result["error"],
+        }
+
+    async def _import_team_candidates(
+        self, items: List[Dict[str, Optional[str]]], db_session: AsyncSession,
+        pool_type: str, *, access_token_key: str,
+    ):
+        """文本和 JSON 共用分组、候选回退及流式进度，解析错误由入口处理。"""
+        import_groups = self._group_team_import_candidates(
+            items, access_token_key=access_token_key
+        )
+
+        total = len(import_groups)
+        yield {
+            "type": "start",
+            "total": total
+        }
+
+        # 逐组导入，每组只统计一次最终结果。
+        success_count = 0
+        failed_count = 0
+
+        for i, candidates in enumerate(import_groups.values()):
+            for data in candidates:
+                result = await self.import_team_single(
+                    access_token=data.get(access_token_key),
+                    db_session=db_session,
+                    email=data.get("email"),
+                    account_id=data.get("account_id"),
+                    id_token=data.get("id_token"),
+                    refresh_token=data.get("refresh_token"),
+                    session_token=data.get("session_token"),
+                    client_id=data.get("client_id"),
+                    pool_type=pool_type
+                )
+                if result["success"]:
+                    break
+
+            if result["success"]:
+                success_count += 1
+            else:
+                failed_count += 1
+
+            yield {
+                "type": "progress",
+                "current": i + 1,
+                "total": total,
+                "success_count": success_count,
+                "failed_count": failed_count,
+                "last_result": self._batch_import_progress(result, data)
+            }
+
+        logger.info(f"批量导入完成: 总数 {total}, 成功 {success_count}, 失败 {failed_count}")
+
+        yield {
+            "type": "finish",
+            "total": total,
+            "success_count": success_count,
+            "failed_count": failed_count
+        }
+
     async def import_team_batch(
         self,
         text: str,
@@ -1486,83 +1674,10 @@ class TeamService:
                 }
                 return
 
-            # 1.1 按邮箱去重 (以前是按 AT，现在改为按邮箱，防止重复处理同一个账号)
-            seen_emails = set()
-            unique_data = []
-            for item in parsed_data:
-                token = item.get("token")
-                email = item.get("email")
-                
-                # 如果没有显式邮箱，尝试从 Token 中提取
-                if not email and token:
-                    try:
-                        extracted = self.jwt_parser.extract_email(token)
-                        if extracted:
-                            email = extracted
-                            item["email"] = email
-                    except:
-                        pass
-                
-                # 确定排重键：优先使用邮箱(不区分大小写)，如果没有则退而求其次使用 Token
-                dedup_key = email.lower() if email else token
-                
-                if dedup_key and dedup_key not in seen_emails:
-                    seen_emails.add(dedup_key)
-                    unique_data.append(item)
-            
-            parsed_data = unique_data
-            total = len(parsed_data)
-            yield {
-                "type": "start",
-                "total": total
-            }
-
-            # 2. 逐个导入
-            success_count = 0
-            failed_count = 0
-
-            for i, data in enumerate(parsed_data):
-                result = await self.import_team_single(
-                    access_token=data.get("token"),
-                    db_session=db_session,
-                    email=data.get("email"),
-                    account_id=data.get("account_id"),
-                    id_token=data.get("id_token"),
-                    refresh_token=data.get("refresh_token"),
-                    session_token=data.get("session_token"),
-                    client_id=data.get("client_id"),
-                    pool_type=pool_type
-                )
-
-                if result["success"]:
-                    success_count += 1
-                else:
-                    failed_count += 1
-
-                yield {
-                    "type": "progress",
-                    "current": i + 1,
-                    "total": total,
-                    "success_count": success_count,
-                    "failed_count": failed_count,
-                    "last_result": {
-                        "email": result.get("email") or data.get("email") or "未知",
-                        "account_id": data.get("account_id", "未指定"),
-                        "success": result["success"],
-                        "team_id": result["team_id"],
-                        "message": result["message"],
-                        "error": result["error"]
-                    }
-                }
-
-            logger.info(f"批量导入完成: 总数 {total}, 成功 {success_count}, 失败 {failed_count}")
-
-            yield {
-                "type": "finish",
-                "total": total,
-                "success_count": success_count,
-                "failed_count": failed_count
-            }
+            async for event in self._import_team_candidates(
+                parsed_data, db_session, pool_type, access_token_key="token",
+            ):
+                yield event
 
         except Exception as e:
             logger.error(f"批量导入失败: {e}")
@@ -1663,51 +1778,10 @@ class TeamService:
                 yield {"type": "error", "error": "JSON 中未找到可导入的 Team 项（需包含 AT/RT/ST）"}
                 return
 
-            total = len(normalized_items)
-            yield {"type": "start", "total": total}
-
-            success_count = 0
-            failed_count = 0
-            for i, data in enumerate(normalized_items):
-                result = await self.import_team_single(
-                    access_token=data.get("access_token"),
-                    db_session=db_session,
-                    email=data.get("email"),
-                    account_id=data.get("account_id"),
-                    id_token=data.get("id_token"),
-                    refresh_token=data.get("refresh_token"),
-                    session_token=data.get("session_token"),
-                    client_id=data.get("client_id"),
-                    pool_type=pool_type
-                )
-
-                if result["success"]:
-                    success_count += 1
-                else:
-                    failed_count += 1
-
-                yield {
-                    "type": "progress",
-                    "current": i + 1,
-                    "total": total,
-                    "success_count": success_count,
-                    "failed_count": failed_count,
-                    "last_result": {
-                        "email": result.get("email") or data.get("email") or "未知",
-                        "account_id": data.get("account_id", "未指定"),
-                        "success": result["success"],
-                        "team_id": result["team_id"],
-                        "message": result["message"],
-                        "error": result["error"]
-                    }
-                }
-
-            yield {
-                "type": "finish",
-                "total": total,
-                "success_count": success_count,
-                "failed_count": failed_count
-            }
+            async for event in self._import_team_candidates(
+                normalized_items, db_session, pool_type, access_token_key="access_token",
+            ):
+                yield event
         except Exception as e:
             logger.error(f"JSON 导入失败: {e}")
             yield {"type": "error", "error": f"JSON 导入过程中发生异常: {str(e)}"}
@@ -1744,6 +1818,9 @@ class TeamService:
             # 2. 确保 AT Token 有效
             access_token = await self.ensure_access_token(team, db_session, force_refresh=force_refresh)
             if not access_token:
+                cooldown = getattr(team, "_upstream_temporary_error", None) or self.chatgpt_service.get_account_cooldown(team.email)
+                if cooldown:
+                    return cooldown
                 if team.status == "banned":
                     return self._admin_error(
                         "team_banned",
@@ -1776,6 +1853,8 @@ class TeamService:
             )
 
             if not account_result["success"]:
+                if account_result.get("temporary"):
+                    return account_result
                 # 如果是 Token 过期，尝试在此处自动重试一次
                 error_msg_raw = str(account_result.get("error", "")).lower()
                 is_token_expired = account_result.get("error_code") == "token_expired" or "token_expired" in error_msg_raw or "token is expired" in error_msg_raw
@@ -1801,6 +1880,8 @@ class TeamService:
                         if account_result["success"]:
                             logger.info(f"Team {team.id} 自动刷新 Token 后重试同步成功")
                         else:
+                            if account_result.get("temporary"):
+                                return account_result
                             # 刷新成功但请求依然失败，标记为过期/异常
                             logger.error(f"Team {team.id} Token 刷新成功但获取账户信息仍失败，标记为 expired")
                             team.status = "expired"
@@ -1811,6 +1892,9 @@ class TeamService:
                                 "凭证刷新成功，但仍无法拉取 Team 信息，请稍后重试；若持续失败，建议重新导入该账号",
                             )
                     else:
+                        cooldown = getattr(team, "_upstream_temporary_error", None) or self.chatgpt_service.get_account_cooldown(team.email)
+                        if cooldown:
+                            return cooldown
                         # 刷新失败，标记为过期
                         logger.error(f"Team {team.id} Token 刷新失败，标记为 expired")
                         team.status = "expired"
@@ -1888,6 +1972,10 @@ class TeamService:
                     identifier=team.email, team_id=team.id
                 ),
             )
+
+            for remote_result in (members_result, invites_result, settings_result):
+                if not remote_result.get("success") and remote_result.get("temporary"):
+                    return remote_result
 
             joined_member_emails = set()
             invited_member_emails = set()
@@ -1998,7 +2086,9 @@ class TeamService:
                 invited_member_emails,
                 db_session
             )
-            effective_members = await self._apply_member_count_floor(team, current_members, db_session)
+            effective_members = await self._apply_member_count_floor(
+                team, current_members, db_session, observed_emails=all_member_emails
+            )
 
             await db_session.commit()
 
@@ -2317,7 +2407,10 @@ class TeamService:
             # 6. 持久化最新人数，避免“查看成员/撤回时已拿到实时列表，但数据库人数仍旧值”
             live_member_count = len(all_members)
             team.last_sync = get_now()
-            effective_members = await self._apply_member_count_floor(team, live_member_count, db_session)
+            effective_members = await self._apply_member_count_floor(
+                team, live_member_count, db_session,
+                observed_emails={m["email"] for m in all_members if m.get("email")},
+            )
 
             # 7. 请求成功，重置错误状态
             await self._reset_error_status(team, db_session)

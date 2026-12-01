@@ -10,6 +10,12 @@ from app.config import Settings
 
 
 class SharedDotenvTests(unittest.TestCase):
+    def test_default_admin_password_is_empty_until_first_secure_bootstrap(self):
+        with patch.dict(os.environ, {}, clear=True):
+            settings = Settings(_env_file=None)
+
+        self.assertEqual(settings.admin_password, "")
+
     def test_shared_dotenv_accepts_deployment_variables_and_legacy_secret(self):
         with tempfile.TemporaryDirectory() as directory:
             env_file = Path(directory) / ".env"

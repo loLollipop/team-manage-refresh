@@ -128,10 +128,13 @@ class RedeemRouteTests(unittest.IsolatedAsyncioTestCase):
                     new=AsyncMock(return_value={"success": False, "error": error}),
                 ):
                     response = await self.client.post(
-                        "/redeem/confirm", json={"email": "user@example.com", "code": "TEST"}
+                        "/redeem/confirm", json={"email": "user@example.com", "code": f"TEST-{error}"}
                     )
                 self.assertEqual(response.status_code, expected_status)
-                self.assertEqual(response.json(), {"detail": error})
+                expected_error = redeem._UNAVAILABLE_CODE_MESSAGE if error in {
+                    "兑换码不存在", "兑换码已使用"
+                } else error
+                self.assertEqual(response.json(), {"detail": expected_error})
 
     async def test_confirm_unexpected_exception_returns_500(self):
         with patch.object(

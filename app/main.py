@@ -23,7 +23,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from contextlib import asynccontextmanager
 # 导入路由
 from app import __version__
-from app.routes import redeem, auth, admin, api, user, warranty
+from app.routes import redeem, auth, admin, api, user, warranty, recovery
 from app.config import settings
 from app.database import init_db, close_db, AsyncSessionLocal, engine
 from app.services.auth import auth_service
@@ -185,12 +185,18 @@ async def configure_proactive_refresh_job_from_settings() -> int:
     return configure_proactive_refresh_job(interval)
 
 
-def configure_warranty_auto_kick_job(enabled: bool, interval_hours: int) -> int:
-    """配置（或重配置）质保过期自动踢人任务。"""
+def configure_warranty_auto_kick_job(
+    enabled: bool,
+    interval_hours: int,
+    unauthorized_enabled: bool = False,
+    admin_invited_enabled: bool = False,
+) -> int:
+    """配置三个自动清退功能共用的定时任务。"""
     normalized_interval = normalize_warranty_auto_kick_interval_hours(interval_hours)
     existing_job = scheduler.get_job("warranty_auto_kick")
+    schedule_enabled = enabled or unauthorized_enabled or admin_invited_enabled
 
-    if not enabled:
+    if not schedule_enabled:
         if existing_job:
             scheduler.remove_job("warranty_auto_kick")
         return normalized_interval
@@ -219,7 +225,7 @@ def configure_warranty_auto_kick_job(enabled: bool, interval_hours: int) -> int:
 
 
 async def configure_warranty_auto_kick_job_from_settings() -> tuple[bool, int]:
-    """从系统设置读取质保过期自动踢人配置并应用到定时任务。"""
+    """从系统设置读取三个自动清退开关并应用共用定时任务。"""
     from app.services.settings import settings_service
 
     async with AsyncSessionLocal() as session:
@@ -233,13 +239,30 @@ async def configure_warranty_auto_kick_job_from_settings() -> tuple[bool, int]:
             "warranty_auto_kick_interval_hours",
             str(DEFAULT_WARRANTY_AUTO_KICK_INTERVAL_HOURS),
         )
+        unauthorized_enabled_raw = await settings_service.get_setting(
+            session,
+            "auto_kick_unauthorized_enabled",
+            "false",
+        )
+        admin_invited_enabled_raw = await settings_service.get_setting(
+            session,
+            "auto_kick_admin_invited_enabled",
+            "false",
+        )
 
     enabled = str(enabled_raw).lower() in {"1", "true", "yes", "on"}
+    unauthorized_enabled = str(unauthorized_enabled_raw).lower() in {"1", "true", "yes", "on"}
+    admin_invited_enabled = str(admin_invited_enabled_raw).lower() in {"1", "true", "yes", "on"}
     interval_hours = normalize_warranty_auto_kick_interval_hours(
         _safe_int(interval_raw, DEFAULT_WARRANTY_AUTO_KICK_INTERVAL_HOURS)
     )
-    applied_interval = configure_warranty_auto_kick_job(enabled, interval_hours)
-    return enabled, applied_interval
+    applied_interval = configure_warranty_auto_kick_job(
+        enabled,
+        interval_hours,
+        unauthorized_enabled,
+        admin_invited_enabled,
+    )
+    return enabled or unauthorized_enabled or admin_invited_enabled, applied_interval
 
 
 async def scheduled_proactive_refresh():
@@ -293,12 +316,35 @@ async def scheduled_periodic_team_status_sync():
 
 
 async def scheduled_warranty_auto_kick():
-    """定时扫描已过期兑换码并自动踢人，并按开关清退非授权成员。"""
+    """按各自独立开关执行三个共用调度周期的自动清退功能。"""
     from app.services.warranty import warranty_service
+    from app.services.settings import settings_service
 
     try:
         async with AsyncSessionLocal() as session:
-            stats = await warranty_service.run_warranty_auto_kick(session)
+            main_enabled_raw = await settings_service.get_setting(
+                session, "warranty_auto_kick_enabled", "false", use_cache=False
+            )
+            unauthorized_enabled_raw = await settings_service.get_setting(
+                session, "auto_kick_unauthorized_enabled", "false", use_cache=False
+            )
+            admin_invited_enabled_raw = await settings_service.get_setting(
+                session, "auto_kick_admin_invited_enabled", "false", use_cache=False
+            )
+    except Exception as e:
+        logger.error(f"读取自动踢人开关失败: {e}")
+        return
+
+    main_enabled = str(main_enabled_raw).strip().lower() in {"1", "true", "yes", "on"}
+    unauthorized_enabled = str(unauthorized_enabled_raw).strip().lower() in {"1", "true", "yes", "on"}
+    admin_invited_enabled = str(admin_invited_enabled_raw).strip().lower() in {"1", "true", "yes", "on"}
+
+    if main_enabled:
+        try:
+            async with AsyncSessionLocal() as session:
+                stats = await warranty_service.run_warranty_auto_kick(
+                    session, enforce_enabled=True
+                )
             if stats.get("success"):
                 logger.info(
                     "质保自动踢人完成: scanned=%s expired=%s destroyed=%s skipped=%s failed=%s dismissed_renewals=%s",
@@ -320,58 +366,58 @@ async def scheduled_warranty_auto_kick():
                     stats.get("dismissed_renewal_requests", 0),
                     stats.get("error"),
                 )
-    except Exception as e:
-        logger.error(f"质保自动踢人任务执行失败: {e}")
+        except Exception as e:
+            logger.error(f"质保自动踢人任务执行失败: {e}")
 
-    # 紧接着跑一次"非授权成员"清退（仅在开关启用时实际执行扫描）。
-    try:
-        async with AsyncSessionLocal() as session:
-            unauth_stats = await warranty_service.run_unauthorized_member_auto_kick(session)
-            if unauth_stats.get("enabled"):
-                if unauth_stats.get("success"):
-                    logger.info(
-                        "非授权成员清退完成: scanned=%s kicked=%s skipped=%s failed=%s",
-                        unauth_stats.get("scanned", 0),
-                        unauth_stats.get("kicked", 0),
-                        unauth_stats.get("skipped", 0),
-                        unauth_stats.get("failed", 0),
-                    )
-                else:
-                    logger.warning(
-                        "非授权成员清退部分失败: scanned=%s kicked=%s skipped=%s failed=%s error=%s",
-                        unauth_stats.get("scanned", 0),
-                        unauth_stats.get("kicked", 0),
-                        unauth_stats.get("skipped", 0),
-                        unauth_stats.get("failed", 0),
-                        unauth_stats.get("error"),
-                    )
-    except Exception as e:
-        logger.error(f"非授权成员清退任务执行失败: {e}")
+    if unauthorized_enabled:
+        try:
+            async with AsyncSessionLocal() as session:
+                unauth_stats = await warranty_service.run_unauthorized_member_auto_kick(session)
+                if unauth_stats.get("enabled"):
+                    if unauth_stats.get("success"):
+                        logger.info(
+                            "非授权成员清退完成: scanned=%s kicked=%s skipped=%s failed=%s",
+                            unauth_stats.get("scanned", 0),
+                            unauth_stats.get("kicked", 0),
+                            unauth_stats.get("skipped", 0),
+                            unauth_stats.get("failed", 0),
+                        )
+                    else:
+                        logger.warning(
+                            "非授权成员清退部分失败: scanned=%s kicked=%s skipped=%s failed=%s error=%s",
+                            unauth_stats.get("scanned", 0),
+                            unauth_stats.get("kicked", 0),
+                            unauth_stats.get("skipped", 0),
+                            unauth_stats.get("failed", 0),
+                            unauth_stats.get("error"),
+                        )
+        except Exception as e:
+            logger.error(f"非授权成员清退任务执行失败: {e}")
 
-    # 再跑一次"后台邀请过期"踢人（独立开关，独立期限）。
-    try:
-        async with AsyncSessionLocal() as session:
-            admin_inv_stats = await warranty_service.run_admin_invited_member_auto_kick(session)
-            if admin_inv_stats.get("enabled"):
-                if admin_inv_stats.get("success"):
-                    logger.info(
-                        "后台邀请过期踢人完成: scanned=%s kicked=%s skipped=%s failed=%s",
-                        admin_inv_stats.get("scanned", 0),
-                        admin_inv_stats.get("kicked", 0),
-                        admin_inv_stats.get("skipped", 0),
-                        admin_inv_stats.get("failed", 0),
-                    )
-                else:
-                    logger.warning(
-                        "后台邀请过期踢人部分失败: scanned=%s kicked=%s skipped=%s failed=%s error=%s",
-                        admin_inv_stats.get("scanned", 0),
-                        admin_inv_stats.get("kicked", 0),
-                        admin_inv_stats.get("skipped", 0),
-                        admin_inv_stats.get("failed", 0),
-                        admin_inv_stats.get("error"),
-                    )
-    except Exception as e:
-        logger.error(f"后台邀请过期踢人任务执行失败: {e}")
+    if admin_invited_enabled:
+        try:
+            async with AsyncSessionLocal() as session:
+                admin_inv_stats = await warranty_service.run_admin_invited_member_auto_kick(session)
+                if admin_inv_stats.get("enabled"):
+                    if admin_inv_stats.get("success"):
+                        logger.info(
+                            "后台邀请过期踢人完成: scanned=%s kicked=%s skipped=%s failed=%s",
+                            admin_inv_stats.get("scanned", 0),
+                            admin_inv_stats.get("kicked", 0),
+                            admin_inv_stats.get("skipped", 0),
+                            admin_inv_stats.get("failed", 0),
+                        )
+                    else:
+                        logger.warning(
+                            "后台邀请过期踢人部分失败: scanned=%s kicked=%s skipped=%s failed=%s error=%s",
+                            admin_inv_stats.get("scanned", 0),
+                            admin_inv_stats.get("kicked", 0),
+                            admin_inv_stats.get("skipped", 0),
+                            admin_inv_stats.get("failed", 0),
+                            admin_inv_stats.get("error"),
+                        )
+        except Exception as e:
+            logger.error(f"后台邀请过期踢人任务执行失败: {e}")
 
 
 @asynccontextmanager
@@ -381,19 +427,34 @@ async def lifespan(app: FastAPI):
     启动时初始化数据库，关闭时释放资源
     """
     logger.info("系统正在启动，正在初始化数据库...")
-    # 默认密钥 / 密码使用预警（不强制退出，避免阻断开发环境）
-    if settings.effective_session_secret_key == "your-secret-key-here-change-in-production":
-        logger.warning(
-            "检测到 Session 签名密钥仍为默认值，请在生产环境配置 SESSION_SECRET_KEY。"
+    # Session 密钥泄露可伪造 Cookie 签名；生产环境不能带着示例/短密钥启动。
+    # DEBUG 明确保留为本机开发例外，但必须记录警告，避免被误认为安全配置。
+    effective_session_secret_key = settings.effective_session_secret_key
+    normalized_session_secret = effective_session_secret_key.strip().casefold()
+    unsafe_session_secret = (
+        len(effective_session_secret_key.strip()) < 32
+        or normalized_session_secret
+        in {
+            "your-secret-key-here-change-in-production",
+            "change-me",
+            "changeme",
+            "secret",
+            "secret-key",
+            "default",
+        }
+    )
+    if unsafe_session_secret:
+        message = (
+            "SESSION_SECRET_KEY 必须使用非示例且至少 32 字符的随机值；"
+            "请配置 SESSION_SECRET_KEY（或兼容的 SECRET_KEY）。"
         )
+        if settings.debug:
+            logger.warning(f"DEBUG=True：{message}")
+        else:
+            raise RuntimeError(message)
     if settings.effective_encryption_key == "your-secret-key-here-change-in-production":
         logger.warning(
             "检测到 Token 加密密钥仍为默认值，请在生产环境配置 ENCRYPTION_KEY。"
-        )
-    if settings.admin_password == "admin123":
-        logger.warning(
-            "检测到 admin_password 仍为默认值 admin123，请通过 ADMIN_PASSWORD 环境变量修改，"
-            "或首次登录后立即在设置页更新管理员密码。"
         )
     if not settings.session_cookie_secure:
         logger.warning(
@@ -412,6 +473,14 @@ async def lifespan(app: FastAPI):
         async with AsyncSessionLocal() as session:
             if not await auth_service.initialize_admin_password(session):
                 raise RuntimeError("管理员密码初始化失败")
+            # 不依据当前环境变量判断旧库：已有库允许 ADMIN_PASSWORD 留空，
+            # 但真正仍在使用历史默认密码的库必须先通过本机工具轮换。
+            password_hash = await auth_service.get_admin_password_hash(session)
+            if password_hash and auth_service.verify_password("admin123", password_hash):
+                raise RuntimeError(
+                    "检测到管理员密码仍为旧默认值 admin123；"
+                    "请在本机运行 reset_admin_password.py 后再启动。"
+                )
 
         # 4. 启动定时任务（间隔支持系统设置动态配置）
         interval = await configure_proactive_refresh_job_from_settings()
@@ -430,17 +499,19 @@ async def lifespan(app: FastAPI):
         warranty_auto_kick_enabled, warranty_auto_kick_interval = await configure_warranty_auto_kick_job_from_settings()
         if warranty_auto_kick_enabled:
             logger.info(
-                "定时任务已启动: 每 %s 小时检查一次质保过期自动踢人",
+                "定时任务已启动: 每 %s 小时检查一次自动清退",
                 warranty_auto_kick_interval,
             )
         else:
-            logger.info("质保过期自动踢人任务已禁用")
+            logger.info("自动清退任务已禁用")
 
         logger.info("数据库初始化完成")
     except Exception as exc:
         # 数据库、迁移或任务初始化失败时不能继续对外提供服务，否则会导致
         # /health 误报成功并在首次真实请求时才暴露故障。
         logger.exception("数据库初始化失败，应用将停止启动")
+        if isinstance(exc, RuntimeError) and "reset_admin_password.py" in str(exc):
+            raise RuntimeError(str(exc)) from exc
         raise RuntimeError("数据库初始化失败，应用未启动") from exc
 
     yield
@@ -561,6 +632,7 @@ app.include_router(redeem.router)
 app.include_router(warranty.router)
 app.include_router(auth.router)
 app.include_router(admin.router)
+app.include_router(recovery.router)
 app.include_router(api.router)
 
 

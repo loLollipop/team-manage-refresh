@@ -5,14 +5,17 @@
 import logging
 import asyncio
 import traceback
+import json
+import uuid
+import hashlib
 from collections import defaultdict
 from typing import Optional, Dict, Any, List, Set
 from datetime import datetime, timedelta
 from sqlalchemy import select, update, delete, func, text, or_
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.database import AsyncSessionLocal
 
-from app.models import RedemptionCode, RedemptionRecord, Team, Setting
+from app.models import RedemptionCode, RedemptionRecord, RedemptionAttempt, Team, Setting
 from app.services.redemption import RedemptionService
 from app.services.team import TeamService
 from app.services.warranty import warranty_service
@@ -289,6 +292,535 @@ class RedeemFlowService:
                 "error": f"自动选择 Team 失败: {str(e)}"
             }
 
+    @staticmethod
+    def _confirmed_invite_recovery_key(email: str, code: str) -> str:
+        identity = json.dumps([email, code], ensure_ascii=False).encode("utf-8")
+        return "redemption_recovery_" + hashlib.sha256(identity).hexdigest()
+
+    @staticmethod
+    def _pending_invite_result() -> Dict[str, Any]:
+        return {
+            "success": False,
+            "error": "邀请结果尚未确认，已保留席位并暂停该码兑换。请稍后使用原邮箱和兑换码重试核对，或联系管理员；系统不会重复发送邀请。",
+        }
+
+    async def _settle_interrupted_attempt(
+        self, db_session: AsyncSession, operation_id: str, preserve: bool
+    ) -> None:
+        """独立事务清理未发送占位，或保留可能已发送的操作。调用方已回滚原事务。"""
+        factory = async_sessionmaker(db_session.bind, expire_on_commit=False, autoflush=False)
+        async with factory() as session:
+            pending = await session.get(RedemptionAttempt, operation_id)
+            if pending is None:
+                return  # 预留未提交，或最终事务已经提交，均不可再减人数。
+            if preserve:
+                if pending.status != "confirmed":
+                    pending.status = "unknown"
+            else:
+                await self.team_service.release_reserved_seat(
+                    pending.team_id, session, pool_type=pending.pool_type, operation_id=operation_id
+                )
+                await session.delete(pending)
+            await session.commit()
+
+    async def _reconcile_pending_invite(
+        self, db_session: AsyncSession, pending: RedemptionAttempt, email: str
+    ) -> Dict[str, Any]:
+        """重试只查询远端。空列表不证明邀请未发送，不能释放或重发。"""
+        if pending.email != email or pending.status == "confirmed":
+            return self._pending_invite_result()
+        details = dict(
+            email=pending.email, code=pending.code, team_id=pending.team_id,
+            pool_type=pending.pool_type, is_virtual_welfare_code=pending.is_virtual_welfare_code,
+            baseline_record_count=pending.baseline_record_count, operation_id=pending.id,
+        )
+        try:
+            async with _team_lock_manager.acquire(details["team_id"]):
+                await db_session.rollback()
+                team = await db_session.get(Team, details["team_id"])
+                if team is None:
+                    return self._pending_invite_result()
+                account_id, identifier = team.account_id, team.email
+                token = await self.team_service.ensure_access_token(team, db_session)
+                if not token:
+                    return self._pending_invite_result()
+                members = await self.chatgpt_service.get_members(
+                    token, account_id, db_session, identifier=identifier, team_id=details["team_id"]
+                )
+                found = bool(members.get("success")) and any(
+                    self.team_service._normalize_member_email(member.get("email")) == email
+                    for member in members.get("members", [])
+                )
+                if not found:
+                    invites = await self.chatgpt_service.get_invites(
+                        token, account_id, db_session, identifier=identifier, team_id=details["team_id"]
+                    )
+                    if invites.get("success"):
+                        found = any(
+                            item.get("email_address") == email
+                            for item in self.team_service._filter_pending_invites(invites.get("items", []))
+                        )
+                if not found:
+                    return self._pending_invite_result()
+                result = await self._persist_confirmed_invite_with_recovery(db_session=db_session, **details)
+                if result.get("success"):
+                    return {
+                        "success": True, "message": "已核对此前邀请，兑换成功，请查收邀请邮件。",
+                        "team_info": result["team_info"],
+                    }
+                return result
+        except Exception:
+            logger.exception("核对未完成邀请失败，保留占位")
+            await db_session.rollback()
+            return self._pending_invite_result()
+
+    @staticmethod
+    def _confirmed_invite_team_info(team: Team) -> Dict[str, Any]:
+        """提取成功响应所需字段，避免把重试 session 中的 ORM 对象带出作用域。"""
+        return {
+            "id": team.id,
+            "team_name": team.team_name,
+            "email": team.email,
+            "expires_at": team.expires_at.isoformat() if team.expires_at else None,
+        }
+
+    async def _apply_confirmed_code_usage(
+        self,
+        *,
+        db_session: AsyncSession,
+        redemption_code: RedemptionCode,
+        code: str,
+        email: str,
+        team_id: int,
+    ) -> None:
+        """把普通/质保码绑定到已确认的远端邀请，保持原有质保窗口语义。"""
+        warranty_expiration_mode = None
+        if redemption_code.has_warranty:
+            warranty_expiration_mode = await settings_service.get_warranty_expiration_mode(db_session)
+
+        previous_used_at = redemption_code.used_at
+        current_use_time = get_now()
+        redemption_code.status = "used"
+        redemption_code.used_by_email = email
+        redemption_code.used_team_id = team_id
+        should_refresh_warranty_window = bool(
+            redemption_code.has_warranty and (
+                previous_used_at is None
+                or warranty_expiration_mode == WARRANTY_EXPIRATION_MODE_REFRESH_ON_REDEEM
+            )
+        )
+
+        if (not redemption_code.has_warranty) or should_refresh_warranty_window:
+            redemption_code.used_at = current_use_time
+        if not redemption_code.has_warranty:
+            return
+
+        extension_days = max(int(getattr(redemption_code, "extension_days", 0) or 0), 0)
+        days = (redemption_code.warranty_days or 30) + extension_days
+        if should_refresh_warranty_window:
+            redemption_code.warranty_expires_at = current_use_time + timedelta(days=days)
+            redemption_code.extension_days = 0
+        elif not redemption_code.warranty_expires_at:
+            base_time = previous_used_at or current_use_time
+            first_use_result = await db_session.execute(
+                select(func.min(RedemptionRecord.redeemed_at))
+                .where(RedemptionRecord.code == code)
+            )
+            first_use_time = first_use_result.scalar()
+            if first_use_time:
+                base_time = first_use_time
+            redemption_code.warranty_expires_at = base_time + timedelta(days=days)
+
+    async def _persist_confirmed_invite_once(
+        self,
+        *,
+        db_session: AsyncSession,
+        email: str,
+        code: str,
+        team_id: int,
+        pool_type: str,
+        is_virtual_welfare_code: bool,
+        baseline_record_count: int,
+        operation_id: str,
+    ) -> Dict[str, Any]:
+        """原子保存已确认发送的远端邀请；匹配记录是事务已落库的幂等标记。"""
+        if not db_session.in_transaction():
+            await db_session.begin()
+
+        existing_result = await db_session.execute(
+            select(RedemptionRecord)
+            .where(
+                RedemptionRecord.email == email,
+                RedemptionRecord.code == code,
+                RedemptionRecord.team_id == team_id,
+            )
+            .order_by(RedemptionRecord.id.asc())
+            .with_for_update()
+        )
+        matching_records = existing_result.scalars().all()
+
+        team_result = await db_session.execute(
+            select(Team)
+            .where(Team.id == team_id, Team.pool_type == pool_type)
+            .with_for_update()
+        )
+        target_team = team_result.scalar_one_or_none()
+        if not target_team:
+            raise RuntimeError(f"已发送邀请对应的 Team {team_id} 不存在或兑换池不匹配")
+
+        if len(matching_records) > baseline_record_count:
+            welfare_used_value = None
+            if is_virtual_welfare_code:
+                used_result = await db_session.execute(
+                    select(Setting).where(Setting.key == "welfare_common_code_used_count")
+                )
+                used_setting = used_result.scalar_one_or_none()
+                welfare_used_value = used_setting.value if used_setting else None
+
+            # 已有记录意味着整笔最终事务已经提交；只读确认不需要再次 commit，
+            # 从而也不会重复更新福利次数、质保窗口或 Team 映射。
+            team_info = self._confirmed_invite_team_info(target_team)
+            await db_session.rollback()
+            return {
+                "success": True,
+                "already_committed": True,
+                "team_info": team_info,
+                "welfare_used_value": welfare_used_value,
+            }
+
+        rc = None
+        if not is_virtual_welfare_code:
+            code_result = await db_session.execute(
+                select(RedemptionCode)
+                .where(RedemptionCode.code == code)
+                .with_for_update()
+            )
+            rc = code_result.scalar_one_or_none()
+            if not rc:
+                raise RuntimeError("已发送邀请对应的兑换码不存在")
+
+        if rc and (not rc.reusable_by_seat):
+            await self._apply_confirmed_code_usage(
+                db_session=db_session,
+                redemption_code=rc,
+                code=code,
+                email=email,
+                team_id=team_id,
+            )
+
+        used_setting = None
+        if is_virtual_welfare_code:
+            current_welfare_code = (await settings_service.get_setting(
+                db_session,
+                "welfare_common_code",
+                "",
+                use_cache=False,
+            ) or "").strip()
+            if not current_welfare_code or current_welfare_code != code:
+                raise RuntimeError("兑换码已失效；远端邀请已发送，无法自动撤销")
+
+            bound_team_id_raw = await settings_service.get_setting(
+                db_session,
+                "welfare_common_code_team_id",
+                "0",
+                use_cache=False,
+            )
+            try:
+                current_bound_team_id = int(str(bound_team_id_raw or "0").strip() or 0)
+            except Exception:
+                current_bound_team_id = 0
+            if current_bound_team_id <= 0 or current_bound_team_id != team_id:
+                raise RuntimeError("福利通用兑换码绑定 Team 已变化；远端邀请已发送，无法自动撤销")
+
+            configured_limit_raw = await settings_service.get_setting(
+                db_session,
+                "welfare_common_code_limit",
+                "0",
+                use_cache=False,
+            )
+            try:
+                configured_limit = int(str(configured_limit_raw or "0").strip() or 0)
+            except Exception:
+                configured_limit = 0
+
+            setting_result = await db_session.execute(
+                select(Setting)
+                .where(Setting.key == "welfare_common_code_used_count")
+                .with_for_update()
+            )
+            used_setting = setting_result.scalar_one_or_none()
+
+            if used_setting:
+                try:
+                    current_used = int((used_setting.value or "0").strip() or 0)
+                except Exception:
+                    current_used = 0
+            else:
+                current_used = 0
+                used_setting = Setting(
+                    key="welfare_common_code_used_count",
+                    value="0",
+                    description="福利通用兑换码已使用次数",
+                )
+                db_session.add(used_setting)
+
+            if configured_limit > 0 and current_used >= configured_limit:
+                raise RuntimeError("兑换码次数已用完；远端邀请已发送，无法自动撤销")
+
+            used_setting.value = str(current_used + 1)
+            await self.redemption_service.ensure_virtual_welfare_shadow_code(db_session, code)
+
+        record = RedemptionRecord(
+            email=email,
+            code=code,
+            team_id=team_id,
+            account_id=target_team.account_id,
+            is_warranty_redemption=bool(rc and rc.has_warranty and (not rc.reusable_by_seat)),
+        )
+        db_session.add(record)
+
+        await self.team_service.upsert_team_email_mapping(
+            team_id,
+            email,
+            status="invited",
+            db_session=db_session,
+            source="redeem",
+        )
+        await db_session.execute(delete(RedemptionAttempt).where(RedemptionAttempt.id == operation_id))
+        await db_session.commit()
+        return {
+            "success": True,
+            "already_committed": False,
+            "team_info": self._confirmed_invite_team_info(target_team),
+            "welfare_used_value": used_setting.value if used_setting is not None else None,
+        }
+
+    async def _persist_confirmed_invite_with_recovery(
+        self,
+        *,
+        db_session: AsyncSession,
+        email: str,
+        code: str,
+        team_id: int,
+        pool_type: str,
+        is_virtual_welfare_code: bool,
+        baseline_record_count: int,
+        operation_id: str,
+        max_attempts: int = 3,
+    ) -> Dict[str, Any]:
+        """对远端已成功的邀请做有界本地恢复，后续尝试绝不再次调用远端。"""
+        retry_factory = None
+        if db_session.bind is not None:
+            retry_factory = async_sessionmaker(
+                db_session.bind,
+                class_=AsyncSession,
+                expire_on_commit=False,
+                autoflush=False,
+            )
+
+        last_error = "未知数据库错误"
+        for persist_attempt in range(max_attempts):
+            retry_session = db_session
+            owns_retry_session = False
+            if persist_attempt > 0:
+                if retry_factory is None:
+                    break
+                retry_session = retry_factory()
+                owns_retry_session = True
+
+            try:
+                result = await self._persist_confirmed_invite_once(
+                    db_session=retry_session,
+                    email=email,
+                    code=code,
+                    team_id=team_id,
+                    pool_type=pool_type,
+                    is_virtual_welfare_code=is_virtual_welfare_code,
+                    baseline_record_count=baseline_record_count,
+                    operation_id=operation_id,
+                )
+                if result.get("welfare_used_value") is not None:
+                    settings_service._cache["welfare_common_code_used_count"] = result["welfare_used_value"]
+                if retry_session is not db_session:
+                    db_session.expire_all()
+                return result
+            except Exception as exc:
+                last_error = str(exc)
+                logger.warning(
+                    "已确认邀请的本地落库失败，准备有界恢复 (%s/%s, code=%s, email=%s, team_id=%s): %s",
+                    persist_attempt + 1,
+                    max_attempts,
+                    code,
+                    email,
+                    team_id,
+                    last_error,
+                )
+                try:
+                    if retry_session.in_transaction():
+                        await retry_session.rollback()
+                except Exception:
+                    logger.exception("清理邀请落库失败事务时发生异常")
+            finally:
+                if owns_retry_session:
+                    try:
+                        await retry_session.close()
+                    except Exception:
+                        logger.exception("关闭邀请恢复会话失败")
+
+            if persist_attempt < max_attempts - 1:
+                await asyncio.sleep(0.2 * (persist_attempt + 1))
+
+        compensation_saved = await self._save_confirmed_invite_compensation(
+            db_session=db_session,
+            email=email,
+            code=code,
+            team_id=team_id,
+            pool_type=pool_type,
+            is_virtual_welfare_code=is_virtual_welfare_code,
+            baseline_record_count=baseline_record_count,
+            operation_id=operation_id,
+        )
+        logger.critical(
+            "远端邀请已确认但本地记录永久落库失败，保留已预留席位待人工核对 "
+            "(code=%s, email=%s, team_id=%s, compensation_saved=%s): %s",
+            code,
+            email,
+            team_id,
+            compensation_saved,
+            last_error,
+        )
+        return {
+            "success": False,
+            "error": (
+                f"邀请已确认发送，但本地兑换记录保存失败；Team {team_id} 的席位已保留。"
+                + ("系统已记录待人工核对状态。" if compensation_saved else "")
+                + "请勿重复兑换，并联系管理员人工核对。"
+            ),
+            "detail": last_error,
+            "compensation_saved": compensation_saved,
+        }
+
+    async def _save_confirmed_invite_compensation(
+        self,
+        *,
+        db_session: AsyncSession,
+        email: str,
+        code: str,
+        team_id: int,
+        pool_type: str,
+        is_virtual_welfare_code: bool,
+        baseline_record_count: int,
+        operation_id: str,
+    ) -> bool:
+        """最终事务永久失败时，尽力保存最小保守状态，阻止普通码再次分配。"""
+        if db_session.bind is None:
+            return False
+
+        compensation_factory = async_sessionmaker(
+            db_session.bind,
+            class_=AsyncSession,
+            expire_on_commit=False,
+            autoflush=False,
+        )
+        async with compensation_factory() as compensation_session:
+            try:
+                # 提交成功但客户端收到了异常时，不重复消费码或福利次数。
+                record_count = await compensation_session.scalar(
+                    select(func.count(RedemptionRecord.id)).where(
+                        RedemptionRecord.email == email,
+                        RedemptionRecord.code == code,
+                        RedemptionRecord.team_id == team_id,
+                    )
+                )
+                marker_key = self._confirmed_invite_recovery_key(email, code)
+                marker = await compensation_session.scalar(select(Setting).where(Setting.key == marker_key))
+                if int(record_count or 0) > baseline_record_count or marker is not None:
+                    await compensation_session.rollback()
+                    return True
+
+                team_result = await compensation_session.execute(
+                    select(Team)
+                    .where(Team.id == team_id, Team.pool_type == pool_type)
+                    .with_for_update()
+                )
+                if not team_result.scalar_one_or_none():
+                    await compensation_session.rollback()
+                    return False
+
+                if not is_virtual_welfare_code:
+                    code_result = await compensation_session.execute(
+                        select(RedemptionCode)
+                        .where(RedemptionCode.code == code)
+                        .with_for_update()
+                    )
+                    redemption_code = code_result.scalar_one_or_none()
+                    if redemption_code and not redemption_code.reusable_by_seat:
+                        await self._apply_confirmed_code_usage(
+                            db_session=compensation_session,
+                            redemption_code=redemption_code,
+                            code=code,
+                            email=email,
+                            team_id=team_id,
+                        )
+
+                used_setting = None
+                if is_virtual_welfare_code:
+                    current_code = await settings_service.get_setting(
+                        compensation_session, "welfare_common_code", "", use_cache=False
+                    )
+                    # 已轮换的码不能消耗新码的额度；旧邀请仍写入核对标记。
+                    if (current_code or "").strip() == code:
+                        used_setting = await compensation_session.scalar(
+                            select(Setting).where(Setting.key == "welfare_common_code_used_count").with_for_update()
+                        )
+                        if used_setting is None:
+                            used_setting = Setting(key="welfare_common_code_used_count", value="0",
+                                                   description="福利通用兑换码已使用次数")
+                            compensation_session.add(used_setting)
+                        try:
+                            current_used = max(int(used_setting.value or "0"), 0)
+                        except (TypeError, ValueError):
+                            current_used = 0
+                        used_setting.value = str(current_used + 1)
+
+                compensation_session.add(Setting(
+                    key=marker_key,
+                    value=json.dumps({
+                        "status": "pending_reconciliation", "email": email, "code": code,
+                        "team_id": team_id, "pool_type": pool_type,
+                        "operation_id": operation_id,
+                        "confirmed_at": get_now().isoformat(),
+                    }, ensure_ascii=False),
+                    description="远端邀请已成功，本地兑换记录待人工核对",
+                ))
+
+                await self.team_service.upsert_team_email_mapping(
+                    team_id,
+                    email,
+                    status="invited",
+                    db_session=compensation_session,
+                    source="redeem",
+                )
+                await compensation_session.execute(
+                    update(RedemptionAttempt).where(RedemptionAttempt.id == operation_id)
+                    .values(status="confirmed")
+                )
+                await compensation_session.commit()
+                if used_setting is not None:
+                    settings_service._cache["welfare_common_code_used_count"] = used_setting.value
+                db_session.expire_all()
+                return True
+            except Exception:
+                if compensation_session.in_transaction():
+                    await compensation_session.rollback()
+                logger.exception(
+                    "保存已确认邀请的最小补偿状态失败 (code=%s, email=%s, team_id=%s)",
+                    code,
+                    email,
+                    team_id,
+                )
+                return False
+
     async def redeem_and_join_team(
         self,
         email: str,
@@ -321,8 +853,30 @@ class RedeemFlowService:
             for attempt in range(max_retries):
                 logger.info(f"兑换尝试 {attempt + 1}/{max_retries} (Code: {code}, Email: {email})")
                 seat_reserved = False
+                remote_invite_confirmed = False
+                invite_started = False
+                invite_result_unknown = False
+                operation_id = uuid.uuid4().hex
+                baseline_record_count = 0
 
                 try:
+                    pending_recovery = await db_session.scalar(
+                        select(Setting.value).where(
+                            Setting.key == self._confirmed_invite_recovery_key(email, code)
+                        )
+                    )
+                    if pending_recovery is not None:
+                        return {
+                            "success": False,
+                            "error": "此前邀请已确认发送，本地兑换记录待人工核对。请勿重复兑换，并联系管理员。",
+                        }
+
+                    pending_attempt = await db_session.scalar(
+                        select(RedemptionAttempt).where(RedemptionAttempt.code == code)
+                    )
+                    if pending_attempt is not None:
+                        return await self._reconcile_pending_invite(db_session, pending_attempt, email)
+
                     validate_result = await self.redemption_service.validate_code(code, db_session)
                     if not validate_result.get("success"):
                         return {"success": False, "error": validate_result.get("error") or "兑换码校验失败"}
@@ -412,6 +966,15 @@ class RedeemFlowService:
                                             await db_session.rollback()
                                             return {"success": False, "error": f"兑换码状态无效: {rc.status}"}
 
+                            # 在远端调用前记录幂等基线，历史兑换记录不代表本次已提交。
+                            baseline_record_count = int(await db_session.scalar(
+                                select(func.count(RedemptionRecord.id)).where(
+                                    RedemptionRecord.email == email,
+                                    RedemptionRecord.code == code,
+                                    RedemptionRecord.team_id == team_id_final,
+                                )
+                            ) or 0)
+
                             # 2. 以数据库原子更新的方式预留席位，避免多实例并发时超拉
                             reserve_result = await self.team_service.reserve_seat_if_available(
                                 team_id=team_id_final,
@@ -426,6 +989,12 @@ class RedeemFlowService:
                             # 提取必要信息后立即提交，释放 DB 锁以进行耗时的 API 调用
                             account_id_to_use = target_team.account_id
                             team_email_to_use = target_team.email
+                            db_session.add(RedemptionAttempt(
+                                id=operation_id, code=code, email=email, team_id=team_id_final,
+                                pool_type=pool_type, is_virtual_welfare_code=is_virtual_welfare_code,
+                                baseline_record_count=baseline_record_count,
+                                minimum_members=target_team.current_members, status="sending",
+                            ))
                             await db_session.commit()
                         except Exception as e:
                             if db_session.in_transaction():
@@ -439,40 +1008,67 @@ class RedeemFlowService:
 
                         access_token = await self.team_service.ensure_access_token(target_team, db_session)
                         if not access_token:
+                            cooldown = getattr(target_team, "_upstream_temporary_error", None) or self.chatgpt_service.get_account_cooldown(team_email_to_use)
+                            if cooldown:
+                                await db_session.rollback()
+                                await self._settle_interrupted_attempt(db_session, operation_id, preserve=False)
+                                seat_reserved = False
+                                return cooldown
                             raise Exception("获取 Team 访问权限失败，账户状态异常")
 
+                        invite_started = True
+                        invite_result_unknown = True  # 异常/取消发生在返回前时，结果必须按未知处理。
                         invite_res = await self.chatgpt_service.send_invite(
                             access_token, account_id_to_use, email, db_session,
                             identifier=team_email_to_use, team_id=team_id_final
                         )
+
+                        invite_result_unknown = bool(invite_res.get("outcome_unknown"))
+                        if invite_result_unknown:
+                            await db_session.rollback()
+                            await self._settle_interrupted_attempt(db_session, operation_id, preserve=True)
+                            return self._pending_invite_result()
+
+                        invite_data = invite_res.get("data") or {}
+                        remote_invite_confirmed = bool(invite_res.get("success")) and not (
+                            "account_invites" in invite_data and not invite_data.get("account_invites")
+                        )
+                        if remote_invite_confirmed:
+                            # 必须先标记远端终态，再进行任何可能失败的本地操作。
+                            seat_reserved = False
 
                         # 4. 后置处理与状态持久化 (第二次短事务)
                         if not db_session.in_transaction():
                             await db_session.begin()
 
                         try:
-                            # 重新载入，确保状态最新
-                            rc = None
-                            if not is_virtual_welfare_code:
-                                res = await db_session.execute(
-                                    select(RedemptionCode).where(RedemptionCode.code == code).with_for_update()
+                            # 成功响应由恢复事务重新载入；失败响应沿用原补偿流程。
+                            if not remote_invite_confirmed:
+                                # 明确拒绝时，与席位释放在同一事务删除占位，避免重试再次释放。
+                                await self.team_service.release_reserved_seat(
+                                    team_id_final, db_session, pool_type=pool_type, operation_id=operation_id
                                 )
-                                rc = res.scalar_one_or_none()
-                            res = await db_session.execute(
-                                select(Team).where(Team.id == team_id_final, Team.pool_type == pool_type).with_for_update()
-                            )
-                            target_team = res.scalar_one_or_none()
+                                seat_reserved = False
+                                await db_session.execute(delete(RedemptionAttempt).where(RedemptionAttempt.id == operation_id))
+                                res = await db_session.execute(
+                                    select(Team).where(Team.id == team_id_final, Team.pool_type == pool_type)
+                                    .with_for_update().execution_options(populate_existing=True)
+                                )
+                                target_team = res.scalar_one_or_none()
 
                             if not invite_res["success"]:
+                                if invite_res.get("temporary"):
+                                    # 已明确未发送/被拒绝时，提交席位释放并停止本轮兑换。
+                                    # 结果不明的 POST 已在上方保留占位，不会到达这里。
+                                    await db_session.commit()
+                                    return {"success": False, "error": invite_res.get("error", "上游暂时不可用，请稍后重试"),
+                                            "error_code": invite_res.get("error_code"), "temporary": True,
+                                            "retry_after": invite_res.get("retry_after")}
                                 err = invite_res.get("error", "邀请失败")
                                 err_str = str(err).lower()
 
                                 if any(kw in err_str for kw in ALREADY_IN_TEAM_KEYWORDS):
                                     logger.info(f"用户 {email} 已经在 Team {team_id_final} 中，本次兑不消耗兑换码")
-
-                                    if seat_reserved and target_team.current_members > 0:
-                                        target_team.current_members -= 1
-                                        seat_reserved = False
 
                                     if target_team.current_members >= target_team.max_members:
                                         target_team.status = "full"
@@ -506,12 +1102,6 @@ class RedeemFlowService:
 
                                 else:
                                     if any(kw in err_str for kw in ["maximum number of seats", "full", "no seats"]):
-                                        if seat_reserved:
-                                            target_team.current_members = max(
-                                                target_team.current_members - 1,
-                                                0
-                                            )
-                                            seat_reserved = False
                                         if target_team.current_members >= target_team.max_members:
                                             target_team.status = "full"
                                         elif target_team.expires_at and target_team.expires_at < get_now():
@@ -520,10 +1110,6 @@ class RedeemFlowService:
                                             target_team.status = "active"
                                         await db_session.commit()
                                         raise Exception(f"该 Team 席位已满 (API Error: {err})")
-
-                                    if seat_reserved and target_team.current_members > 0:
-                                        target_team.current_members -= 1
-                                        seat_reserved = False
 
                                     if target_team.current_members >= target_team.max_members:
                                         target_team.status = "full"
@@ -561,11 +1147,7 @@ class RedeemFlowService:
 
                                     raise Exception(err)
 
-                            invite_data = invite_res.get("data", {})
                             if "account_invites" in invite_data and not invite_data.get("account_invites"):
-                                if seat_reserved and target_team.current_members > 0:
-                                    target_team.current_members -= 1
-                                    seat_reserved = False
                                 if target_team.current_members >= target_team.max_members:
                                     target_team.status = "full"
                                 elif target_team.expires_at and target_team.expires_at < get_now():
@@ -575,145 +1157,33 @@ class RedeemFlowService:
                                 await db_session.commit()
                                 raise Exception("Team账号受限: 官方拦截下发(响应空列表)，请检查账单/风控状态")
 
-                            # 成功逻辑
-                            if rc and (not rc.reusable_by_seat):
-                                warranty_expiration_mode = None
-                                if rc.has_warranty:
-                                    warranty_expiration_mode = await settings_service.get_warranty_expiration_mode(db_session)
-
-                                previous_used_at = rc.used_at
-                                current_use_time = get_now()
-                                rc.status = "used"
-                                rc.used_by_email = email
-                                rc.used_team_id = team_id_final
-                                should_refresh_warranty_window = bool(
-                                    rc.has_warranty and (
-                                        previous_used_at is None
-                                        or warranty_expiration_mode == WARRANTY_EXPIRATION_MODE_REFRESH_ON_REDEEM
-                                    )
-                                )
-
-                                if (not rc.has_warranty) or should_refresh_warranty_window:
-                                    rc.used_at = current_use_time
-                                if rc.has_warranty:
-                                    extension_days = max(int(getattr(rc, "extension_days", 0) or 0), 0)
-                                    days = (rc.warranty_days or 30) + extension_days
-                                    if should_refresh_warranty_window:
-                                        rc.warranty_expires_at = current_use_time + timedelta(days=days)
-                                        # 质保窗口已重置：admin 上一轮针对原使用者发放的人工续期天数
-                                        # 已经被本次重新计算消化掉，不应在新窗口里继续累加。
-                                        rc.extension_days = 0
-                                    elif not rc.warranty_expires_at:
-                                        base_time = previous_used_at or current_use_time
-                                        first_use_result = await db_session.execute(
-                                            select(func.min(RedemptionRecord.redeemed_at))
-                                            .where(RedemptionRecord.code == code)
-                                        )
-                                        first_use_time = first_use_result.scalar()
-                                        if first_use_time:
-                                            base_time = first_use_time
-                                        rc.warranty_expires_at = base_time + timedelta(days=days)
-
-                            if is_virtual_welfare_code:
-                                current_welfare_code = (await settings_service.get_setting(
-                                    db_session,
-                                    "welfare_common_code",
-                                    "",
-                                    use_cache=False,
-                                ) or "").strip()
-                                if not current_welfare_code or current_welfare_code != code:
-                                    raise Exception("兑换码已失效，请刷新页面后使用最新福利通用兑换码")
-
-                                bound_team_id_raw = await settings_service.get_setting(
-                                    db_session,
-                                    "welfare_common_code_team_id",
-                                    "0",
-                                    use_cache=False,
-                                )
-                                try:
-                                    current_bound_team_id = int(str(bound_team_id_raw or "0").strip() or 0)
-                                except Exception:
-                                    current_bound_team_id = 0
-                                if current_bound_team_id <= 0 or current_bound_team_id != team_id_final:
-                                    raise Exception("当前福利通用兑换码仅可兑换到其绑定的 Team")
-
-                                configured_limit_raw = await settings_service.get_setting(
-                                    db_session,
-                                    "welfare_common_code_limit",
-                                    "0",
-                                    use_cache=False,
-                                )
-                                try:
-                                    configured_limit = int(str(configured_limit_raw or "0").strip() or 0)
-                                except Exception:
-                                    configured_limit = 0
-
-                                setting_res = await db_session.execute(
-                                    select(Setting)
-                                    .where(Setting.key == "welfare_common_code_used_count")
-                                    .with_for_update()
-                                )
-                                used_setting = setting_res.scalar_one_or_none()
-
-                                if used_setting:
-                                    try:
-                                        current_used = int((used_setting.value or "0").strip() or 0)
-                                    except Exception:
-                                        current_used = 0
-                                else:
-                                    current_used = 0
-                                    used_setting = Setting(
-                                        key="welfare_common_code_used_count",
-                                        value="0",
-                                        description="福利通用兑换码已使用次数"
-                                    )
-                                    db_session.add(used_setting)
-
-                                if configured_limit > 0 and current_used >= configured_limit:
-                                    raise Exception("兑换码次数已用完，无法进行兑换")
-
-                                used_setting.value = str(current_used + 1)
-                                # 注意：缓存写入必须等到事务成功 commit 之后再做，
-                                # 否则一旦后续步骤失败 rollback，进程内缓存会被永久污染。
-
-                            if is_virtual_welfare_code:
-                                await self.redemption_service.ensure_virtual_welfare_shadow_code(db_session, code)
-
-                            record = RedemptionRecord(
+                            # 远端已明确确认邀请成功。从这里开始只允许有界重试本地最终事务，
+                            # 绝不能回到外层再次占位、选 Team 或发送邀请。
+                            persist_result = await self._persist_confirmed_invite_with_recovery(
+                                db_session=db_session,
                                 email=email,
                                 code=code,
                                 team_id=team_id_final,
-                                account_id=target_team.account_id,
-                                is_warranty_redemption=(bool(rc and rc.has_warranty and (not rc.reusable_by_seat)))
-                            )
-                            db_session.add(record)
-
-                            await self.team_service.upsert_team_email_mapping(
-                                team_id_final,
-                                email,
-                                status="invited",
-                                db_session=db_session,
-                                source="redeem"
+                                pool_type=pool_type,
+                                is_virtual_welfare_code=is_virtual_welfare_code,
+                                baseline_record_count=baseline_record_count,
+                                operation_id=operation_id,
                             )
 
+                            # 无论最终事务是否能落库，远端邀请都已经实际占用了这个席位，
+                            # 因此禁止外层补偿逻辑释放或重新分配它。
                             seat_reserved = False
+                            if not persist_result.get("success"):
+                                return {
+                                    "success": False,
+                                    "error": persist_result.get("error")
+                                    or "邀请已确认发送，但本地兑换记录保存失败，请联系管理员",
+                                }
 
-                            await db_session.commit()
-
-                            # 事务提交成功后再刷新进程内缓存，防止回滚后缓存与 DB 脱节。
-                            if is_virtual_welfare_code and used_setting is not None:
-                                settings_service._cache["welfare_common_code_used_count"] = used_setting.value
-
-                            # 核心步骤成功，准备返回结果
                             success_result = {
                                 "success": True,
                                 "message": "兑换成功！邀请链接已发送至您的邮箱，请及时查收。",
-                                "team_info": {
-                                    "id": team_id_final,
-                                    "team_name": target_team.team_name,
-                                    "email": target_team.email,
-                                    "expires_at": target_team.expires_at.isoformat() if target_team.expires_at else None
-                                }
+                                "team_info": persist_result["team_info"],
                             }
                             core_success = True
                         except Exception as e:
@@ -725,6 +1195,16 @@ class RedeemFlowService:
                     if core_success:
                         break
 
+                except asyncio.CancelledError:
+                    # 占位在发送前已经持久化；即使进程在这里退出也不会再自动发送。
+                    try:
+                        await asyncio.shield(db_session.rollback())
+                        await asyncio.shield(self._settle_interrupted_attempt(
+                            db_session, operation_id, preserve=invite_started
+                        ))
+                    except Exception:
+                        logger.exception("取消兑换时清理占位失败，持久化操作需核对")
+                    raise
                 except Exception as e:
                     last_error = str(e)
                     logger.error(f"兑换迭代失败 ({attempt+1}): {last_error}")
@@ -735,24 +1215,46 @@ class RedeemFlowService:
                     except Exception:
                         pass
 
-                    if seat_reserved and team_id_final:
+                    if invite_result_unknown:
                         try:
-                            if db_session.in_transaction():
-                                await db_session.rollback()
-                            await db_session.begin()
-                            reserved_team = await db_session.get(Team, team_id_final)
-                            if reserved_team:
-                                await self.team_service.release_reserved_seat(
-                                    team_id=team_id_final,
-                                    db_session=db_session,
-                                    pool_type=reserved_team.pool_type or "normal",
-                                )
-                                await db_session.commit()
-                            else:
-                                await db_session.rollback()
+                            await self._settle_interrupted_attempt(db_session, operation_id, preserve=True)
                         except Exception:
-                            if db_session.in_transaction():
-                                await db_session.rollback()
+                            logger.exception("保存未知邀请状态失败；发送前占位仍保留")
+                        return self._pending_invite_result()
+
+                    if remote_invite_confirmed:
+                        # 恢复过程本身抛错时也不可回到远端邀请重试。
+                        compensation_saved = False
+                        try:
+                            compensation_saved = await self._save_confirmed_invite_compensation(
+                                db_session=db_session, email=email, code=code,
+                                team_id=team_id_final, pool_type=pool_type,
+                                is_virtual_welfare_code=is_virtual_welfare_code,
+                                baseline_record_count=baseline_record_count,
+                                operation_id=operation_id,
+                            )
+                        except Exception:
+                            logger.exception("已确认邀请的兜底补偿失败")
+                        logger.critical(
+                            "已确认邀请发生本地异常，保留席位并停止重试 "
+                            "(code=%s, email=%s, team_id=%s, compensation_saved=%s): %s",
+                            code, email, team_id_final, compensation_saved, last_error,
+                        )
+                        return {
+                            "success": False,
+                            "error": (
+                                f"邀请已确认发送，但本地兑换记录保存失败；Team {team_id_final} 的席位已保留。"
+                                + ("系统已记录待人工核对状态。" if compensation_saved else "")
+                                + "请勿重复兑换，并联系管理员人工核对。"
+                            ),
+                        }
+
+                    if team_id_final:
+                        try:
+                            await self._settle_interrupted_attempt(db_session, operation_id, preserve=False)
+                        except Exception:
+                            logger.exception("释放未完成占位失败，停止重试")
+                            return self._pending_invite_result()
 
                     # 判读是否中断重试
                     if any(kw in last_error for kw in ["不存在", "已使用", "已有正在使用", "质保已过期", "当前兑换码不会被消耗"]):
