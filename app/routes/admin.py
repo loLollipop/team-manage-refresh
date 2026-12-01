@@ -139,7 +139,9 @@ class AddMembersRequest(BaseModel):
 class CodeGenerateRequest(BaseModel):
     """兑换码生成请求"""
     type: str = Field(..., description="生成类型: single 或 batch")
-    code: Optional[str] = Field(None, description="自定义兑换码 (单个生成)")
+    # Keep an empty value valid so the service can generate a random code, while
+    # matching the public verification endpoint's maximum accepted code length.
+    code: Optional[str] = Field(None, max_length=128, description="自定义兑换码 (单个生成)")
     count: Optional[int] = Field(None, description="生成数量 (批量生成)")
     expires_days: Optional[int] = Field(None, description="有效期天数")
     has_warranty: bool = Field(False, description="是否为质保兑换码")
@@ -985,11 +987,13 @@ async def revoke_team_invite(
     try:
         logger.info(f"管理员从 Team {team_id} 撤回邀请: {member_data.email}")
 
-        result = await team_service.revoke_team_invite(
-            team_id=team_id,
-            email=member_data.email,
-            db_session=db
-        )
+        from app.services.redeem_flow import _team_lock_manager
+        async with _team_lock_manager.acquire(team_id):
+            result = await team_service.remove_invite_or_member(
+                team_id=team_id,
+                email=member_data.email,
+                db_session=db,
+            )
 
         if not result["success"]:
             return JSONResponse(
@@ -1590,6 +1594,7 @@ async def cleanup_invalid_codes(
 @router.get("/codes/export")
 async def export_codes(
     search: Optional[str] = None,
+    status_filter: Optional[str] = None,
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
@@ -1598,6 +1603,7 @@ async def export_codes(
 
     Args:
         search: 搜索关键词
+        status_filter: 状态筛选
         db: 数据库会话
         current_user: 当前用户（需要登录）
 
@@ -1613,14 +1619,27 @@ async def export_codes(
         logger.info("管理员导出兑换码为Excel")
 
         # 获取所有兑换码 (导出不分页，传入大数量)
-        codes_result = await redemption_service.get_all_codes(db, page=1, per_page=100000, search=search, pool_type="normal")
+        codes_result = await redemption_service.get_all_codes(
+            db,
+            page=1,
+            per_page=100000,
+            search=search,
+            status=status_filter,
+            pool_type="normal",
+        )
         all_codes = codes_result.get("codes", [])
         
         # 结果可能带统计信息，我们只取 codes
 
         # 创建Excel文件到内存
         output = BytesIO()
-        workbook = xlsxwriter.Workbook(output, {'in_memory': True})
+        # Exported codes, emails, and dates are user-controlled text. Disable
+        # XlsxWriter's formula/URL inference so their literal value is retained.
+        workbook = xlsxwriter.Workbook(output, {
+            'in_memory': True,
+            'strings_to_formulas': False,
+            'strings_to_urls': False,
+        })
         worksheet = workbook.add_worksheet('兑换码列表')
 
         # 定义格式
@@ -1780,7 +1799,7 @@ async def records_page(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     page: Optional[str] = "1",
-    per_page: int = 20,
+    per_page: int = Query(20, gt=0),
     db: AsyncSession = Depends(get_db),
     current_user: dict = Depends(require_admin)
 ):
@@ -1851,15 +1870,19 @@ async def records_page(
 
             filtered_records.append(record)
 
-        # 获取Team信息并关联到记录
-        teams_result = await team_service.get_all_teams(db)
-        teams = teams_result.get("teams", [])
-        team_map = {team["id"]: team for team in teams}
+        # Fetch only the teams referenced by these records. get_all_teams()
+        # defaults to 20 rows, which previously omitted names for older teams.
+        team_ids = {record.get("team_id") for record in filtered_records if record.get("team_id") is not None}
+        team_map = {}
+        if team_ids:
+            team_result = await db.execute(
+                select(Team.id, Team.team_name).where(Team.id.in_(team_ids))
+            )
+            team_map = dict(team_result.all())
 
         # 为记录添加Team名称
         for record in filtered_records:
-            team = team_map.get(record["team_id"])
-            record["team_name"] = team["team_name"] if team else None
+            record["team_name"] = team_map.get(record["team_id"])
 
         # 计算统计数据
         now = get_now()

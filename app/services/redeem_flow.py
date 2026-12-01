@@ -13,8 +13,6 @@ from typing import Optional, Dict, Any, List, Set
 from datetime import datetime, timedelta
 from sqlalchemy import select, update, delete, func, text, or_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from app.database import AsyncSessionLocal
-
 from app.models import RedemptionCode, RedemptionRecord, RedemptionAttempt, Team, Setting
 from app.services.redemption import RedemptionService
 from app.services.team import TeamService
@@ -101,6 +99,23 @@ class RedeemFlowService:
         self.warranty_service = warranty_service
         self.team_service = TeamService()
         self.chatgpt_service = chatgpt_service
+        # ``asyncio`` only keeps weak references to scheduled tasks.  Keep the
+        # redemption follow-up work alive until it has completed, then release
+        # the reference automatically.
+        self._background_tasks: Set[asyncio.Task] = set()
+
+    def _schedule_background_task(self, coroutine: Any) -> Optional[asyncio.Task]:
+        """Schedule fire-and-forget work while retaining a strong task reference.
+
+        Some focused tests replace ``asyncio.create_task`` with a coroutine
+        closer that returns ``None``.  Accept that test seam without trying to
+        treat the placeholder as a real task.
+        """
+        task = asyncio.create_task(coroutine)
+        if task is not None:
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+        return task
 
     async def verify_code_and_get_teams(
         self,
@@ -419,7 +434,8 @@ class RedeemFlowService:
         days = (redemption_code.warranty_days or 30) + extension_days
         if should_refresh_warranty_window:
             redemption_code.warranty_expires_at = current_use_time + timedelta(days=days)
-            redemption_code.extension_days = 0
+            # 后续续期审批和到期清理仍以基础天数 + 累计续期计算，不能只保留到期时间。
+            redemption_code.extension_days = extension_days
         elif not redemption_code.warranty_expires_at:
             base_time = previous_used_at or current_use_time
             first_use_result = await db_session.execute(
@@ -945,6 +961,10 @@ class RedeemFlowService:
                             # 1. 验证和锁定码（福利通用码不在 redemption_codes 表落库）
                             rc = None
                             if not is_virtual_welfare_code:
+                                # 与后台删除共享数据库写锁，避免校验后、预留前兑换码被删除。
+                                await db_session.execute(update(RedemptionCode).where(
+                                    RedemptionCode.code == code
+                                ).values(status=RedemptionCode.status))
                                 stmt = select(RedemptionCode).where(RedemptionCode.code == code).with_for_update()
                                 res = await db_session.execute(stmt)
                                 rc = res.scalar_one_or_none()
@@ -1278,11 +1298,11 @@ class RedeemFlowService:
                         continue
 
             if core_success:
-                # 后台异步验证任务 (循环检测 3 次，确保 API 数据同步) - 移至后台以极大提高并发并防止 HTTP 超时
-                asyncio.create_task(self._background_verify_sync(team_id_final, email))
+                # 后台异步验证任务不阻塞 HTTP 响应；强引用避免 Task 在完成前被 GC 回收。
+                self._schedule_background_task(self._background_verify_sync(team_id_final, email))
 
                 # 补货通知任务 (异步)
-                asyncio.create_task(notification_service.check_and_notify_low_stock())
+                self._schedule_background_task(notification_service.check_and_notify_low_stock())
 
                 return success_result
             else:
@@ -1292,38 +1312,8 @@ class RedeemFlowService:
                 }
 
     async def _background_verify_sync(self, team_id: int, email: str):
-        """
-        后台异步验证并同步 (不阻塞 HTTP 请求)
-        """
-        async with AsyncSessionLocal() as db_session:
-            try:
-                is_verified = False
-                for i in range(3):
-                    await asyncio.sleep(5)
-                    # 每次同步前确保 session 是最新的
-                    sync_res = await self.team_service.sync_team_info(team_id, db_session)
-                    member_emails = [m.lower() for m in sync_res.get("member_emails", [])]
-                    if email.lower() in member_emails:
-                        is_verified = True
-                        logger.info(f"Team {team_id} [Background] 同步确认成功 (尝试第 {i+1} 次)")
-                        break
-
-                    if i < 2:
-                        logger.warning(f"Team {team_id} [Background] 尚未见到成员 {email}，准备第 {i+2} 次重试...")
-
-                if not is_verified:
-                    logger.error(f"检测到“虚假成功”: Team {team_id} 兑换成功但 15s 后仍查不到成员 {email}")
-                    # 在后台标记异常
-                    stmt = select(Team).where(Team.id == team_id)
-                    t_res = await db_session.execute(stmt)
-                    target_t = t_res.scalar_one_or_none()
-                    if target_t:
-                        await self.team_service._handle_api_error(
-                            {"success": False, "error": "兑换成功但 3 次同步均未见成员", "error_code": "ghost_success"},
-                            target_t, db_session
-                        )
-            except Exception as e:
-                logger.error(f"后台同步校验发生异常: {e}")
+        """Use TeamService's conservative shared invite-verification policy."""
+        await self.team_service._background_verify_invite(team_id, email)
 
 
 # 创建全局实例

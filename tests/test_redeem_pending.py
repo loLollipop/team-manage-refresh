@@ -179,6 +179,26 @@ class RedeemPendingAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remote.member_calls, [])
         self.assertEqual(remote.invite_calls, [])
 
+    async def test_admin_delete_during_remote_invite_preserves_code_and_final_ledger(self):
+        from app.services.redemption import RedemptionService
+        code = "DELETE-INFLIGHT"
+        await self._seed_normal(code)
+        remote = BlockingRemote()
+        task = asyncio.create_task(self._redeem(remote, code=code))
+        try:
+            await asyncio.wait_for(remote.started.wait(), timeout=5)
+            async with self.sessions() as session:
+                denied = await asyncio.wait_for(RedemptionService().delete_code(code, session), timeout=5)
+                self.assertFalse(denied["success"])
+        finally:
+            remote.unblock.set()
+            result = await asyncio.wait_for(task, timeout=10)
+        self.assertTrue(result["success"], result)
+        _, attempts, records = await self._state(code)
+        self.assertEqual(attempts, [])
+        self.assertEqual(len(records), 1)
+        self.assertEqual(len(remote.send_calls), 1)
+
     async def test_empty_or_failed_reconciliation_keeps_pending_and_never_reposts(self):
         code = "PENDING-EMPTY-REMOTE-001"
         await self._seed_normal(code)

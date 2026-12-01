@@ -60,6 +60,10 @@ def run_auto_migration():
         cursor = conn.cursor()
         
         migrations_applied = []
+
+        if not column_exists(cursor, "teams", "members_observed_at"):
+            cursor.execute("ALTER TABLE teams ADD COLUMN members_observed_at DATETIME")
+            migrations_applied.append("teams.members_observed_at")
         
         # 检查并添加质保相关字段
         if not column_exists(cursor, "redemption_codes", "has_warranty"):
@@ -196,6 +200,10 @@ def run_auto_migration():
                 ADD COLUMN is_admin_invited BOOLEAN NOT NULL DEFAULT 0
             """)
             migrations_applied.append("team_email_mappings.is_admin_invited")
+
+        if not column_exists(cursor, "team_email_mappings", "membership_started_at"):
+            cursor.execute("ALTER TABLE team_email_mappings ADD COLUMN membership_started_at DATETIME")
+            migrations_applied.append("team_email_mappings.membership_started_at")
 
         cursor.execute("""
             CREATE UNIQUE INDEX IF NOT EXISTS idx_team_email_unique

@@ -5,7 +5,7 @@ Team 管理服务
 import logging
 import json
 import asyncio
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Callable, Awaitable
 from datetime import datetime, timedelta
 import pytz
 from sqlalchemy import select, update, delete, func, or_, case
@@ -35,6 +35,7 @@ ACTIVE_TEAM_EMAIL_STATUSES = (
     TEAM_EMAIL_STATUS_INVITED,
     TEAM_EMAIL_STATUS_JOINED,
 )
+RemovalGuard = Callable[[], Awaitable[Optional[Dict[str, Any]]]]
 
 
 class TeamService:
@@ -208,6 +209,7 @@ class TeamService:
         pool_type: str = "normal",
         *,
         operation_id: Optional[str] = None,
+        reserved_at: Optional[datetime] = None,
     ) -> None:
         """释放已预留席位；预留后若同步过，保留人数至下一次完整同步。"""
         remaining = case((Team.current_members > 0, Team.current_members - 1), else_=0)
@@ -217,8 +219,12 @@ class TeamService:
             ))
             if reserved_at is None:
                 return
+        if reserved_at is not None:
             # 同步可能已按邮箱去重，原预留不再是独立的 +1，不能盲减。
-            remaining = case((Team.last_sync >= reserved_at, Team.current_members), else_=remaining)
+            remaining = case((or_(
+                Team.members_observed_at >= reserved_at,
+                Team.last_sync >= reserved_at,
+            ), Team.current_members), else_=remaining)
         await db_session.execute(
             update(Team).where(Team.id == team_id, Team.pool_type == pool_type).values(
                 current_members=remaining,
@@ -487,6 +493,7 @@ class TeamService:
             )
 
         team.current_members = effective_members
+        team.members_observed_at = get_now()
         if preserve_unavailable and team.status in {"banned", "error", "expired"}:
             pass
         elif team.expires_at and team.expires_at < get_now():
@@ -565,11 +572,19 @@ class TeamService:
                 source=source,
                 last_seen_at=current_time,
                 missing_sync_count=0,
+                membership_started_at=current_time,
                 is_admin_invited=bool(is_admin_invited) if is_admin_invited else False,
             )
             db_session.add(mapping)
             return mapping
 
+        if status in ACTIVE_TEAM_EMAIL_STATUSES and (
+            mapping.status == TEAM_EMAIL_STATUS_REMOVED
+            or is_admin_invited is True
+            or source == "redeem"
+        ):
+            # 映射可复用，但新邀请/兑换不能继承上一轮的到期时间。
+            mapping.membership_started_at = current_time
         mapping.status = status
         mapping.source = source
         mapping.last_seen_at = current_time
@@ -625,6 +640,8 @@ class TeamService:
         for email in normalized_joined:
             mapping = existing_mappings.get(email)
             if mapping:
+                if mapping.status == TEAM_EMAIL_STATUS_REMOVED:
+                    mapping.membership_started_at = seen_at
                 mapping.status = TEAM_EMAIL_STATUS_JOINED
                 mapping.source = "sync"
                 mapping.last_seen_at = seen_at
@@ -638,12 +655,15 @@ class TeamService:
                         source="sync",
                         last_seen_at=seen_at,
                         missing_sync_count=0,
+                        membership_started_at=seen_at,
                     )
                 )
 
         for email in normalized_invited:
             mapping = existing_mappings.get(email)
             if mapping:
+                if mapping.status == TEAM_EMAIL_STATUS_REMOVED:
+                    mapping.membership_started_at = seen_at
                 mapping.status = TEAM_EMAIL_STATUS_INVITED
                 mapping.source = "sync"
                 mapping.last_seen_at = seen_at
@@ -657,12 +677,16 @@ class TeamService:
                         source="sync",
                         last_seen_at=seen_at,
                         missing_sync_count=0,
+                        membership_started_at=seen_at,
                     )
                 )
 
         active_emails = normalized_joined | normalized_invited
         for email, mapping in existing_mappings.items():
             if email not in active_emails and mapping.status in ACTIVE_TEAM_EMAIL_STATUSES:
+                if mapping.source == "admin_pending":
+                    # 已发出的手工邀请结果未知，列表暂缺不能释放持久化占位。
+                    continue
                 mapping.missing_sync_count = (mapping.missing_sync_count or 0) + 1
                 if mapping.missing_sync_count >= TEAM_EMAIL_SYNC_MISS_THRESHOLD:
                     mapping.status = TEAM_EMAIL_STATUS_REMOVED
@@ -838,7 +862,10 @@ class TeamService:
         result = await db_session.execute(stmt)
         teams = result.scalars().all()
 
-        stats = {"total": len(teams), "refreshed": 0, "skipped": 0, "failed": 0}
+        stats = {
+            "total": len(teams), "refreshed": 0, "skipped": 0, "failed": 0,
+            "recovered": 0, "recovery_failed": 0,
+        }
 
         for team in teams:
             if team.status == "banned":
@@ -856,14 +883,27 @@ class TeamService:
                 logger.warning(f"Team {team.id} Token 解析失败,尝试直接刷新: {e}")
                 expire_at = None
 
-            if expire_at and expire_at > threshold_time:
+            refresh_due = not expire_at or expire_at <= threshold_time
+            recovery_due = team.status == "expired" and (
+                not team.expires_at or team.expires_at >= get_now()
+            )
+            if not refresh_due and not recovery_due:
                 stats["skipped"] += 1
                 continue
 
-            new_token = await self.ensure_access_token(team, db_session, force_refresh=True)
+            new_token = await self.ensure_access_token(team, db_session, force_refresh=refresh_due)
             if new_token:
-                stats["refreshed"] += 1
-                logger.info(f"✅ Team {team.id} ({team.email}) Token 预刷新成功")
+                stats["refreshed" if refresh_due else "skipped"] += 1
+                if team.status == "expired":
+                    # 凭据恢复不代表订阅和席位仍可用。完整核实后才能重新分配；
+                    # 临时故障保留 expired，下轮用已有有效 AT 重试，避免反复轮换 RT。
+                    recovery = await self.sync_team_info(team.id, db_session, require_active_account=True)
+                    if recovery.get("success"):
+                        if team.status in {"active", "full"}:
+                            stats["recovered"] += 1
+                    else:
+                        stats["recovery_failed"] += 1
+                logger.info("Team %s Token 检查完成，当前状态: %s", team.id, team.status)
             else:
                 stats["failed"] += 1
                 logger.warning(f"❌ Team {team.id} ({team.email}) Token 预刷新失败")
@@ -1111,11 +1151,15 @@ class TeamService:
                     identifier=email
                 )
 
-                current_members = 0
-                if members_result["success"]:
-                    current_members += members_result["total"]
+                joined_emails = {
+                    self._normalize_member_email(member.get("email"))
+                    for member in members_result.get("members", [])
+                } if members_result["success"] else set()
+                current_members = int(members_result.get("total", 0)) if members_result["success"] else 0
                 if invites_result["success"]:
-                    current_members += invites_result["total"]
+                    current_members += len(self._filter_pending_invites(
+                        invites_result.get("items", []), joined_emails=joined_emails,
+                    ))
 
                 # 解析过期时间
                 expires_at = self._parse_remote_expires_at(selected_account.get("expires_at"))
@@ -1790,7 +1834,9 @@ class TeamService:
         self,
         team_id: int,
         db_session: AsyncSession,
-        force_refresh: bool = False
+        force_refresh: bool = False,
+        *,
+        require_active_account: bool = False,
     ) -> Dict[str, Any]:
         """
         同步单个 Team 的信息
@@ -1799,6 +1845,7 @@ class TeamService:
             team_id: Team ID
             db_session: 数据库会话
             force_refresh: 是否强制刷新 Token
+            require_active_account: 保留旧调用兼容；所有同步均要求原工作空间订阅有效
 
         Returns:
             结果字典,包含 success, message, error
@@ -1932,24 +1979,17 @@ class TeamService:
                     current_account = acc
                     break
 
-            if not current_account:
-                # 如果当前 account_id 不存在,使用第一个活跃的
-                for acc in team_accounts:
-                    if acc["has_active_subscription"]:
-                        current_account = acc
-                        break
-
-                if not current_account and team_accounts:
-                    current_account = team_accounts[0]
-
-            if not current_account:
-                team.status = "error"
+            if (
+                not current_account or current_account.get("has_active_subscription") is not True
+            ):
+                # 一条 Team 对应固定工作空间，其他工作空间不能继承其成员和兑换历史。
+                if team.status != "banned":
+                    team.status = "expired"
                 await db_session.commit()
-                return {
-                    "success": False,
-                    "message": None,
-                    "error": "该 Token 没有关联任何 Team 账户"
-                }
+                return self._admin_error(
+                    "team_subscription_unconfirmed",
+                    "原工作空间不存在或订阅尚未确认有效，保留不可用状态等待后续核实",
+                )
 
             # 5. 小并发获取只读信息 (成员、邀请、账户设置)
             members_result, invites_result, settings_result = await asyncio.gather(
@@ -2406,11 +2446,29 @@ class TeamService:
 
             # 6. 持久化最新人数，避免“查看成员/撤回时已拿到实时列表，但数据库人数仍旧值”
             live_member_count = len(all_members)
-            team.last_sync = get_now()
             effective_members = await self._apply_member_count_floor(
                 team, live_member_count, db_session,
                 observed_emails={m["email"] for m in all_members if m.get("email")},
+                preserve_unavailable=True,
             )
+
+            remote_by_email = {member["email"]: member for member in all_members}
+            pending_manual = (await db_session.scalars(select(TeamEmailMapping).where(
+                TeamEmailMapping.team_id == team_id,
+                TeamEmailMapping.source == "admin_pending",
+                TeamEmailMapping.status.in_(ACTIVE_TEAM_EMAIL_STATUSES),
+            ))).all()
+            for mapping in pending_manual:
+                if mapping.email in remote_by_email:
+                    mapping.status = remote_by_email[mapping.email]["status"]
+                    mapping.source = "sync"
+                else:
+                    all_members.append({
+                        "user_id": None, "email": mapping.email,
+                        "name": "邀请结果待核对", "role": None,
+                        "added_at": mapping.created_at.isoformat() if mapping.created_at else None,
+                        "status": "invited", "local_pending": True,
+                    })
 
             # 7. 请求成功，重置错误状态
             await self._reset_error_status(team, db_session)
@@ -2435,7 +2493,9 @@ class TeamService:
         self,
         team_id: int,
         email: str,
-        db_session: AsyncSession
+        db_session: AsyncSession,
+        *,
+        before_remove: Optional[RemovalGuard] = None,
     ) -> Dict[str, Any]:
         """
         撤回 Team 邀请
@@ -2467,6 +2527,11 @@ class TeamService:
                     "token_refresh_failed",
                     "该 Team 的登录凭证已过期，且自动刷新失败，请重新登录或重新导入",
                 )
+
+            if before_remove is not None:
+                stopped = await before_remove()
+                if stopped is not None:
+                    return stopped
 
             # 3. 调用 ChatGPT API 撤回邀请
             revoke_result = await self.chatgpt_service.delete_invite(
@@ -2529,6 +2594,18 @@ class TeamService:
         self,
         team_id: int,
         email: str,
+        db_session: AsyncSession,
+    ) -> Dict[str, Any]:
+        # 与兑换共用 Team 锁；容量依然通过数据库原子更新预留。
+        from app.services.redeem_flow import _team_lock_manager
+        async with _team_lock_manager.acquire(team_id):
+            await db_session.rollback()
+            return await self._add_team_member_locked(team_id, email, db_session)
+
+    async def _add_team_member_locked(
+        self,
+        team_id: int,
+        email: str,
         db_session: AsyncSession
     ) -> Dict[str, Any]:
         """
@@ -2549,6 +2626,8 @@ class TeamService:
                 "邮箱格式不正确",
             )
 
+        reservation_saved = False
+        invite_started = False
         try:
             # 1. 查询 Team
             stmt = select(Team).where(Team.id == team_id)
@@ -2616,24 +2695,52 @@ class TeamService:
                 )
 
             mapping_result = await db_session.execute(
-                select(TeamEmailMapping.status).where(
+                select(TeamEmailMapping).where(
                     TeamEmailMapping.team_id == team_id,
                     TeamEmailMapping.email == normalized_email,
                 )
             )
-            existing_mapping_status = mapping_result.scalar_one_or_none()
-            had_active_mapping = existing_mapping_status in ACTIVE_TEAM_EMAIL_STATUSES
+            existing_mapping = mapping_result.scalar_one_or_none()
+            if existing_mapping and existing_mapping.source == "admin_pending" and existing_mapping.status in ACTIVE_TEAM_EMAIL_STATUSES:
+                return self._admin_error("invite_pending", "此前邀请仍待核对，请刷新成员列表确认后再操作")
+            had_active_mapping = bool(existing_mapping and existing_mapping.status in ACTIVE_TEAM_EMAIL_STATUSES)
+            pool_type = team.pool_type
+            if not had_active_mapping:
+                reserved = await self.reserve_seat_if_available(team_id, db_session, pool_type=pool_type)
+                if not reserved["success"]:
+                    await db_session.rollback()
+                    return self._admin_error("team_full", reserved["error"])
+                team = reserved["team"]
+            reserved_at = get_now()
+            await self.upsert_team_email_mapping(
+                team_id, normalized_email, TEAM_EMAIL_STATUS_INVITED, db_session,
+                source="admin_pending", is_admin_invited=True, seen_at=reserved_at,
+            )
+            account_id, identifier = team.account_id, team.email
+            # 请求发出前提交席位和待核对映射。后续提交失败、取消或重启均不丢占位。
+            await db_session.commit()
+            reservation_saved = True
 
             # 4. 调用 ChatGPT API 发送邀请
+            invite_started = True
             invite_result = await self.chatgpt_service.send_invite(
                 access_token,
-                team.account_id,
+                account_id,
                 normalized_email,
                 db_session,
-                identifier=team.email, team_id=team.id
+                identifier=identifier, team_id=team_id
             )
 
+            if invite_result.get("outcome_unknown"):
+                return self._admin_error("invite_pending", "邀请结果待核对，席位已保留，请刷新成员列表确认")
+
             if not invite_result["success"]:
+                # 明确拒绝才释放本次预留；结果未知时保持 admin_pending。
+                await self.mark_team_email_mapping_removed(team_id, normalized_email, db_session, source="admin_add")
+                if not had_active_mapping:
+                    await self.release_reserved_seat(team_id, db_session, pool_type, reserved_at=reserved_at)
+                await db_session.commit()
+                reservation_saved = False
                 # 检查是否封号或 Token 失效
                 if await self._handle_api_error(invite_result, team, db_session):
                     error_msg = invite_result.get("error", "未知错误")
@@ -2674,14 +2781,6 @@ class TeamService:
                 source="admin_add",
                 is_admin_invited=True,
             )
-            if not had_active_mapping:
-                team.current_members = min(team.current_members + 1, team.max_members)
-                if team.expires_at and team.expires_at < get_now():
-                    team.status = "expired"
-                elif team.current_members >= team.max_members:
-                    team.status = "full"
-                else:
-                    team.status = "active"
             await db_session.commit()
 
             logger.info(f"添加成员成功: {normalized_email} -> Team {team_id}")
@@ -2689,11 +2788,7 @@ class TeamService:
             # 6. 请求成功，重置错误状态
             await self._reset_error_status(team, db_session)
 
-            # 7. 异步校验"虚假成功"：发邀请的接口偶尔返回 200 但成员列表不立即出现，
-            # 之前是同步轮询 3 次 (最长阻塞 15s)，列表延迟时会让管理员看到“邀请发送失败”
-            # 并把整个 Team 标记为 error，即便邮件实际已经发到客户邮箱。
-            # 这里改成后台校验，与兑换码邀请保持同样行为：HTTP 立即返回，后台 15s 内
-            # 仍未见到该邮箱才标记 ghost_success。
+            # 7. 与兑换邀请共用后台核验，不阻塞响应，也不将列表延迟当作账号异常。
             try:
                 bg_task = asyncio.create_task(
                     self._background_verify_admin_invite(team_id, normalized_email)
@@ -2714,12 +2809,15 @@ class TeamService:
                 "email": normalized_email,
             }
 
+        except asyncio.CancelledError:
+            await db_session.rollback()
+            raise
         except Exception:
             await db_session.rollback()
             logger.exception("添加成员失败")
             return self._admin_error(
-                "invite_failed",
-                "添加成员失败，请稍后重试",
+                "invite_pending" if reservation_saved and invite_started else "invite_failed",
+                "邀请结果待核对，席位已保留，请刷新成员列表确认" if reservation_saved and invite_started else "添加成员失败，请稍后重试",
             )
 
     # 后台邀请校验：每隔 5s 轮询一次成员列表，最多 12 次（共 60s 窗口）。
@@ -2729,53 +2827,37 @@ class TeamService:
     _ADMIN_INVITE_VERIFY_INTERVAL_SECONDS = 5
 
     async def _background_verify_admin_invite(self, team_id: int, email: str) -> None:
-        """后台异步校验后台手工邀请是否真正下发。
+        """保留管理员邀请入口，复用兑换邀请的同一核验逻辑。"""
+        await self._background_verify_invite(team_id, email)
 
-        策略：邀请请求返回成功后，每 5s 轮询一次 Team 成员列表，最多 60s。
-        - 见到该邮箱即结束
-        - 60s 内未见到只 logger.error 留痕，**不再把 Team 标记为 error**：
-          OpenAI 实际丢邀请的 ghost_success 是极少数情况，而列表延迟更常见。
-          本地 team_email_mapping 已经记录 is_admin_invited=True 兜底，下次扫描
-          仍会保护该成员；真要是邀请被丢，missing_sync_count 机制会在多轮扫描
-          后兜底处理，不会让 Team 状态因为单次邀请的列表延迟突然翻成异常。
-        """
+    async def _background_verify_invite(self, team_id: int, email: str) -> None:
+        """有限核验邀请；读取失败或列表延迟均不能证明 Team 不可用。"""
         # 延迟 import 防止循环引用
         from app.database import AsyncSessionLocal
 
-        normalized_email = (email or "").lower()
+        normalized_email = self._normalize_member_email(email)
+        if not normalized_email:
+            return
         attempts = self._ADMIN_INVITE_VERIFY_ATTEMPTS
         interval = self._ADMIN_INVITE_VERIFY_INTERVAL_SECONDS
-        async with AsyncSessionLocal() as db_session:
-            try:
-                is_verified = False
-                for i in range(attempts):
-                    await asyncio.sleep(interval)
+        try:
+            for i in range(attempts):
+                await asyncio.sleep(interval)
+                # 每轮使用新会话，等待期间不持有数据库事务或旧 ORM 状态。
+                async with AsyncSessionLocal() as db_session:
                     sync_res = await self.sync_team_info(team_id, db_session)
-                    member_emails = [m.lower() for m in sync_res.get("member_emails", [])]
-                    if normalized_email in member_emails:
-                        is_verified = True
-                        logger.info(
-                            f"Team {team_id} [admin_invite_bg] 同步确认成功 "
-                            f"(尝试第 {i+1}/{attempts} 次, 用时 ~{(i+1)*interval}s)"
-                        )
-                        break
-                    if i < attempts - 1:
-                        logger.info(
-                            f"Team {team_id} [admin_invite_bg] 尚未见到成员 {normalized_email}，"
-                            f"准备第 {i+2}/{attempts} 次重试..."
-                        )
-
-                if not is_verified:
-                    # 仅记录日志，不翻 Team 状态。
-                    # 之前的 _handle_api_error(ghost_success) 会把 Team 标为 error，
-                    # 但实际上列表延迟比真正 ghost_success 常见得多，会造成大量误报。
-                    logger.error(
-                        f"Team {team_id} [admin_invite_bg] {attempts*interval}s 内仍未在成员列表中"
-                        f"看到 {normalized_email}。本地 mapping 已记录 admin_invited，"
-                        f"等待后续同步或人工核查（不自动翻 Team 状态）"
-                    )
-            except Exception as exc:
-                logger.error(f"后台邀请校验发生异常 (team={team_id}, email={normalized_email}): {exc}")
+                if not sync_res.get("success"):
+                    logger.info("Team %s 邀请核验暂未完成，等待后续同步", team_id)
+                    return
+                member_emails = {
+                    self._normalize_member_email(m) for m in sync_res.get("member_emails", [])
+                }
+                if normalized_email in member_emails:
+                    logger.info("Team %s 邀请核验成功（第 %s 次）", team_id, i + 1)
+                    return
+            logger.warning("Team %s 邀请列表仍未确认 %s，保留当前状态，等待后续同步或人工核查", team_id, normalized_email)
+        except Exception:
+            logger.exception("后台邀请核验异常 (team=%s)", team_id)
 
     async def add_team_members(
         self,
@@ -2971,7 +3053,9 @@ class TeamService:
         team_id: int,
         user_id: str,
         db_session: AsyncSession,
-        email: Optional[str] = None
+        email: Optional[str] = None,
+        *,
+        before_remove: Optional[RemovalGuard] = None,
     ) -> Dict[str, Any]:
         """
         删除 Team 成员
@@ -3003,6 +3087,11 @@ class TeamService:
                     "token_refresh_failed",
                     "该 Team 的登录凭证已过期，且自动刷新失败，请重新登录或重新导入",
                 )
+
+            if before_remove is not None:
+                stopped = await before_remove()
+                if stopped is not None:
+                    return stopped
 
             # 3. 调用 ChatGPT API 删除成员
             delete_result = await self.chatgpt_service.delete_member(
@@ -3381,7 +3470,9 @@ class TeamService:
         self,
         team_id: int,
         email: str,
-        db_session: AsyncSession
+        db_session: AsyncSession,
+        *,
+        before_remove: Optional[RemovalGuard] = None,
     ) -> Dict[str, Any]:
         """
         撤回邀请或删除成员 (根据邮箱自动判断)
@@ -3403,24 +3494,39 @@ class TeamService:
             all_members = members_result["members"]
             
             # 2. 查找匹配的记录
-            target = next((m for m in all_members if m["email"] == email), None)
+            email = self._normalize_member_email(email)
+            target = next((m for m in all_members if m["email"] == email and not m.get("local_pending")), None)
             
             if not target:
                 logger.warning(f"在 Team {team_id} 中未找到邮箱为 {email} 的成员或邀请")
                 # get_team_members 已拿到实时成员/邀请列表，但历史记录可能已经落后。
                 # 此时主动同步一次，确保 current_members/status 与远端保持一致，
                 # 否则撤回记录等后续流程会删除本地 RedemptionRecord，却保留错误的人数统计。
-                await self.sync_team_info(team_id, db_session)
+                if before_remove is not None:
+                    stopped = await before_remove()
+                    if stopped is not None:
+                        return stopped
+                await self.mark_team_email_mapping_removed(team_id, email, db_session, source="api")
+                team = await db_session.get(Team, team_id)
+                remote_members = [member for member in all_members if not member.get("local_pending")]
+                if team:
+                    await self._apply_member_count_floor(
+                        team, len(remote_members), db_session,
+                        observed_emails={member["email"] for member in remote_members if member.get("email")},
+                        preserve_unavailable=True,
+                    )
+                await db_session.commit()
                 # 即使没找到也返回成功，以便上层逻辑继续更新记录
                 return {"success": True, "message": "成员已不存在"}
 
             # 3. 根据状态执行删除
+            guard_kwargs = {"before_remove": before_remove} if before_remove is not None else {}
             if target["status"] == "joined":
                 # 已加入，调用删除成员
-                return await self.delete_team_member(team_id, target["user_id"], db_session, email=email)
+                return await self.delete_team_member(team_id, target["user_id"], db_session, email=email, **guard_kwargs)
             else:
                 # 待加入，调用撤回邀请
-                return await self.revoke_team_invite(team_id, email, db_session)
+                return await self.revoke_team_invite(team_id, email, db_session, **guard_kwargs)
 
         except Exception:
             logger.exception("撤回邀请或删除成员时发生异常")
@@ -3482,7 +3588,9 @@ class TeamService:
     async def get_total_available_seats(
         self,
         db_session: AsyncSession,
-        pool_type: str = "normal"
+        pool_type: str = "normal",
+        *,
+        raise_on_error: bool = False,
     ) -> int:
         """
         获取所有活跃 Team 的总剩余车位数
@@ -3498,6 +3606,8 @@ class TeamService:
             return result.scalar() or 0
         except Exception as e:
             logger.error(f"获取总可用车位数失败: {e}")
+            if raise_on_error:
+                raise
             return 0
 
     async def get_stats(

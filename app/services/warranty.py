@@ -10,7 +10,7 @@ from sqlalchemy import select, and_, or_, delete, update, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import RedemptionCode, RedemptionRecord, RenewalRequest, Team, TeamEmailMapping
+from app.models import RedemptionCode, RedemptionRecord, RenewalRequest, Setting, Team, TeamEmailMapping
 from app.services.settings import (
     settings_service,
     WARRANTY_EXPIRATION_MODE_REFRESH_ON_REDEEM,
@@ -56,6 +56,17 @@ class WarrantyService:
         """初始化质保服务"""
         from app.services.team import TeamService
         self.team_service = TeamService()
+
+    @staticmethod
+    async def _get_fresh_setting(
+        db_session: AsyncSession,
+        key: str,
+        default: Optional[str] = None,
+    ) -> Optional[str]:
+        """直接读取设置值，绕过进程缓存与 ORM identity map。"""
+        result = await db_session.execute(select(Setting.value).where(Setting.key == key))
+        value = result.scalar_one_or_none()
+        return default if value is None else value
 
     @staticmethod
     def _get_total_warranty_days(redemption_code: RedemptionCode) -> int:
@@ -924,6 +935,7 @@ class WarrantyService:
                     RedemptionCode.used_by_email.is_not(None),
                     RedemptionCode.used_team_id.is_not(None),
                     RedemptionCode.used_at.is_not(None),
+                    or_(RedemptionCode.reusable_by_seat.is_(False), RedemptionCode.reusable_by_seat.is_(None)),
                 )
                 .order_by(RedemptionCode.used_at.asc(), RedemptionCode.id.asc())
             )
@@ -996,6 +1008,27 @@ class WarrantyService:
         self,
         db_session: AsyncSession,
         code: str,
+        *,
+        enforce_enabled: bool = False,
+    ) -> Dict[str, Any]:
+        from app.services.redeem_flow import _code_lock_manager, _team_lock_manager
+        normalized_code = str(code or "").strip()
+        async with _code_lock_manager.acquire(normalized_code):
+            team_id = await db_session.scalar(select(RedemptionCode.used_team_id).where(
+                RedemptionCode.code == normalized_code
+            ))
+            await db_session.rollback()
+            if team_id is None:
+                return await self._kick_and_destroy_expired_code_locked(db_session, normalized_code, enforce_enabled=enforce_enabled)
+            async with _team_lock_manager.acquire(team_id):
+                return await self._kick_and_destroy_expired_code_locked(db_session, normalized_code, enforce_enabled=enforce_enabled)
+
+    async def _kick_and_destroy_expired_code_locked(
+        self,
+        db_session: AsyncSession,
+        code: str,
+        *,
+        enforce_enabled: bool = False,
     ) -> Dict[str, Any]:
         """对单个已过期兑换码执行踢人与销毁。
 
@@ -1053,6 +1086,9 @@ class WarrantyService:
             except Exception:
                 pass
 
+            if redemption_code.reusable_by_seat:
+                return {"success": True, "code": normalized_code, "category": "skipped", "skip_reason": "shared_code"}
+
             expiration_mode = await settings_service.get_warranty_expiration_mode(db_session)
             usage_period_days = await self._get_auto_kick_usage_period_days(db_session)
             expiry_date = await self._resolve_auto_kick_expiry_date(
@@ -1109,7 +1145,55 @@ class WarrantyService:
                     "warranty_expires_at": expiry_date.isoformat(),
                 }
 
-            removal_result = await self.team_service.remove_invite_or_member(team_id, email, db_session)
+            from app.services.redemption import redemption_service
+
+            async def before_remove():
+                fresh = (await db_session.execute(select(RedemptionCode).where(
+                    RedemptionCode.code == normalized_code
+                ).execution_options(populate_existing=True))).scalar_one_or_none()
+                reason = None
+                if fresh is None or fresh.reusable_by_seat:
+                    reason = "code_changed"
+                elif fresh.used_team_id != team_id or self.team_service._normalize_member_email(fresh.used_by_email) != email:
+                    reason = "binding_changed"
+                else:
+                    mode = settings_service.normalize_warranty_expiration_mode(await self._get_fresh_setting(
+                        db_session, "warranty_expiration_mode", "first_use",
+                    ))
+                    period = self._normalize_auto_kick_usage_period_days(await self._get_fresh_setting(
+                        db_session, "auto_kick_usage_period_days", "30",
+                    ))
+                    current_expiry = await self._resolve_auto_kick_expiry_date(
+                        db_session, fresh, expiration_mode=mode, usage_period_days=period,
+                    )
+                    if not current_expiry or current_expiry >= get_now():
+                        reason = "not_expired"
+                    if enforce_enabled:
+                        enabled = await self._get_fresh_setting(db_session, "warranty_auto_kick_enabled", "false")
+                        since_raw = await self._get_fresh_setting(db_session, "warranty_auto_kick_enabled_since", "")
+                        try:
+                            since = datetime.fromisoformat(since_raw) if since_raw else None
+                        except ValueError:
+                            since = None
+                        if str(enabled).lower() not in {"true", "1", "yes", "on"}:
+                            reason = "disabled"
+                        elif since and fresh.used_at and fresh.used_at < since:
+                            reason = "outside_enabled_window"
+                if reason:
+                    return {"success": True, "code": normalized_code, "category": "skipped", "skip_reason": reason}
+                if await redemption_service.has_other_membership(
+                    db_session, code=normalized_code, team_id=team_id, email=email,
+                ):
+                    return {"success": True, "preserve_membership": True, "message": "保留该邮箱的其他有效成员资格"}
+                return None
+
+            removal_result = await before_remove()
+            if removal_result is None:
+                removal_result = await self.team_service.remove_invite_or_member(
+                    team_id, email, db_session, before_remove=before_remove,
+                )
+            if removal_result.get("category") == "skipped":
+                return removal_result
             removal_message = str(removal_result.get("message") or "")
             removal_error = str(removal_result.get("error") or "")
             removal_success = bool(removal_result.get("success"))
@@ -1144,7 +1228,7 @@ class WarrantyService:
                 "team_id": team_id,
                 "email": email,
                 "category": "destroyed",
-                "action": "destroyed_after_absent" if already_absent else "kicked_and_destroyed",
+                "action": "destroyed_preserving_membership" if removal_result.get("preserve_membership") else ("destroyed_after_absent" if already_absent else "kicked_and_destroyed"),
                 "message": destroy_result.get("message") or "自动踢人并销毁兑换码成功",
                 "destroyed_records": destroy_result.get("deleted_records", 0),
                 "dismissed_renewal_requests": destroy_result.get("dismissed_renewal_requests", 0),
@@ -1219,7 +1303,8 @@ class WarrantyService:
             if enforce_enabled and not await is_enabled():
                 stopped_by_disabled = True
                 break
-            item_result = await self.kick_and_destroy_expired_warranty_code(db_session, candidate.get("code", ""))
+            guard_kwargs = {"enforce_enabled": True} if enforce_enabled else {}
+            item_result = await self.kick_and_destroy_expired_warranty_code(db_session, candidate.get("code", ""), **guard_kwargs)
             results.append(item_result)
             category = item_result.get("category")
             if category == "destroyed":
@@ -1252,14 +1337,14 @@ class WarrantyService:
         """扫描所有 Team 中的"非授权成员"。
 
         定义为：仍处于 invited / joined 状态的 TeamEmailMapping，且全部满足：
-        - ``mapping.created_at >= auto_kick_unauthorized_enabled_since``：仅在
+        - 本轮入组时间不早于 ``auto_kick_unauthorized_enabled_since``：仅在
           开关启用之后新加入的成员才参与扫描，避免误杀历史已存在的成员；
         - 邮箱不是该 Team 的管理员邮箱（``team.email``）；
         - 该映射 ``is_admin_invited`` 不为 True（非后台手工邀请）；
         - 不存在 (team_id, email) 的 ``RedemptionRecord``（非通过兑换码加入）。
         """
         try:
-            enabled = await settings_service.get_setting(
+            enabled = await self._get_fresh_setting(
                 db_session, "auto_kick_unauthorized_enabled", "false"
             )
             if str(enabled).strip().lower() not in ("1", "true", "yes", "on"):
@@ -1272,7 +1357,7 @@ class WarrantyService:
                     "error": None,
                 }
 
-            since_raw = await settings_service.get_setting(
+            since_raw = await self._get_fresh_setting(
                 db_session, "auto_kick_unauthorized_enabled_since", ""
             )
             enabled_since: Optional[datetime] = None
@@ -1292,15 +1377,20 @@ class WarrantyService:
                     "error": None,
                 }
 
-            # 1. 拿出所有"开启之后创建"且仍在活跃状态的映射
+            # 1. 按本轮成员生命周期起点筛选。旧数据没有
+            #    membership_started_at 时才回退 created_at。
+            lifecycle_started_at = func.coalesce(
+                TeamEmailMapping.membership_started_at,
+                TeamEmailMapping.created_at,
+            )
             stmt = (
                 select(TeamEmailMapping, Team)
                 .join(Team, Team.id == TeamEmailMapping.team_id)
                 .where(
                     TeamEmailMapping.status.in_(("invited", "joined")),
                     TeamEmailMapping.is_admin_invited.is_(False),
-                    TeamEmailMapping.created_at.is_not(None),
-                    TeamEmailMapping.created_at >= enabled_since,
+                    lifecycle_started_at.is_not(None),
+                    lifecycle_started_at >= enabled_since,
                 )
                 .order_by(TeamEmailMapping.team_id.asc(), TeamEmailMapping.id.asc())
             )
@@ -1327,7 +1417,7 @@ class WarrantyService:
             redeem_pairs: set = set()
             if unique_emails:
                 rec_stmt = select(RedemptionRecord.team_id, RedemptionRecord.email).where(
-                    RedemptionRecord.email.in_(unique_emails)
+                    func.lower(func.trim(RedemptionRecord.email)).in_(unique_emails)
                 )
                 rec_result = await db_session.execute(rec_stmt)
                 redeem_pairs = {
@@ -1374,11 +1464,107 @@ class WarrantyService:
                 "error": f"扫描非授权成员失败: {str(e)}",
             }
 
+    @staticmethod
+    def _cleanup_skip_result(
+        team_id: int,
+        email: str,
+        skip_reason: str,
+    ) -> Dict[str, Any]:
+        """构造清退资格复核的统一跳过结果。"""
+        return {
+            "success": True,
+            "team_id": team_id,
+            "email": email,
+            "category": "skipped",
+            "skip_reason": skip_reason,
+            "error": None,
+        }
+
+    async def _check_unauthorized_cleanup_eligibility(
+        self,
+        db_session: AsyncSession,
+        team_id: int,
+        normalized_email: str,
+        *,
+        enforce_enabled: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """按当前数据库状态复核非授权成员是否仍可清退。"""
+        enabled_since: Optional[datetime] = None
+        if enforce_enabled:
+            enabled = await self._get_fresh_setting(
+                db_session,
+                "auto_kick_unauthorized_enabled",
+                "false",
+            )
+            if str(enabled).strip().lower() not in ("1", "true", "yes", "on"):
+                return self._cleanup_skip_result(
+                    team_id, normalized_email, "automation_disabled"
+                )
+            since_raw = await self._get_fresh_setting(
+                db_session,
+                "auto_kick_unauthorized_enabled_since",
+                "",
+            )
+            try:
+                enabled_since = datetime.fromisoformat(str(since_raw).strip()) if since_raw else None
+            except ValueError:
+                enabled_since = None
+            if not enabled_since:
+                return self._cleanup_skip_result(
+                    team_id, normalized_email, "missing_enabled_since"
+                )
+
+        # populate_existing 避免同一 Session identity map 返回扫描或上一次复核的旧状态。
+        mapping = (await db_session.execute(
+            select(TeamEmailMapping)
+            .where(
+                TeamEmailMapping.team_id == team_id,
+                func.lower(func.trim(TeamEmailMapping.email)) == normalized_email,
+            )
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if not mapping or mapping.status not in ("invited", "joined"):
+            return self._cleanup_skip_result(team_id, normalized_email, "no_active_mapping")
+        if mapping.is_admin_invited:
+            return self._cleanup_skip_result(team_id, normalized_email, "is_admin_invited")
+
+        lifecycle_started_at = mapping.membership_started_at or mapping.created_at
+        if enforce_enabled and (
+            lifecycle_started_at is None or lifecycle_started_at < enabled_since
+        ):
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "outside_enabled_window"
+            )
+
+        team = (await db_session.execute(
+            select(Team)
+            .where(Team.id == team_id)
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if team:
+            owner_email = self.team_service._normalize_member_email(team.email)
+            if owner_email and owner_email == normalized_email:
+                return self._cleanup_skip_result(team_id, normalized_email, "team_owner")
+
+        rec_count = (await db_session.execute(
+            select(func.count(RedemptionRecord.id)).where(
+                RedemptionRecord.team_id == team_id,
+                func.lower(func.trim(RedemptionRecord.email)) == normalized_email,
+            )
+        )).scalar() or 0
+        if rec_count > 0:
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "has_redemption_record"
+            )
+        return None
+
     async def kick_unauthorized_team_member(
         self,
         db_session: AsyncSession,
         team_id: int,
         email: str,
+        *,
+        enforce_enabled: bool = False,
     ) -> Dict[str, Any]:
         """对单个非授权成员执行踢人。
 
@@ -1398,65 +1584,31 @@ class WarrantyService:
                     "error": "team_id 或 email 不合法",
                 }
 
-            # 重读 mapping 防止并发情况下 admin 刚刚把它标成白名单。
-            stmt = select(TeamEmailMapping).where(
-                TeamEmailMapping.team_id == team_id,
-                TeamEmailMapping.email == normalized_email,
+            eligibility_result = await self._check_unauthorized_cleanup_eligibility(
+                db_session,
+                team_id,
+                normalized_email,
+                enforce_enabled=enforce_enabled,
             )
-            result = await db_session.execute(stmt)
-            mapping = result.scalar_one_or_none()
-            if not mapping or mapping.status not in ("invited", "joined"):
-                return {
-                    "success": True,
-                    "team_id": team_id,
-                    "email": normalized_email,
-                    "category": "skipped",
-                    "skip_reason": "no_active_mapping",
-                    "error": None,
-                }
-            if mapping.is_admin_invited:
-                return {
-                    "success": True,
-                    "team_id": team_id,
-                    "email": normalized_email,
-                    "category": "skipped",
-                    "skip_reason": "is_admin_invited",
-                    "error": None,
-                }
+            if eligibility_result is not None:
+                return eligibility_result
 
-            # owner 邮箱二次兜底
-            team = await db_session.get(Team, team_id)
-            if team:
-                owner_email = self.team_service._normalize_member_email(team.email)
-                if owner_email and owner_email == normalized_email:
-                    return {
-                        "success": True,
-                        "team_id": team_id,
-                        "email": normalized_email,
-                        "category": "skipped",
-                        "skip_reason": "team_owner",
-                        "error": None,
-                    }
-
-            # 兑换记录二次兜底（避免与 redeem 流程并发）
-            rec_stmt = select(func.count(RedemptionRecord.id)).where(
-                RedemptionRecord.team_id == team_id,
-                RedemptionRecord.email == normalized_email,
-            )
-            rec_count = (await db_session.execute(rec_stmt)).scalar() or 0
-            if rec_count > 0:
-                return {
-                    "success": True,
-                    "team_id": team_id,
-                    "email": normalized_email,
-                    "category": "skipped",
-                    "skip_reason": "has_redemption_record",
-                    "error": None,
-                }
+            async def before_remove() -> Optional[Dict[str, Any]]:
+                return await self._check_unauthorized_cleanup_eligibility(
+                    db_session,
+                    team_id,
+                    normalized_email,
+                    enforce_enabled=enforce_enabled,
+                )
 
             remove_result = await self.team_service.remove_invite_or_member(
-                team_id, normalized_email, db_session
+                team_id,
+                normalized_email,
+                db_session,
+                before_remove=before_remove,
             )
+            if remove_result.get("category") == "skipped":
+                return remove_result
             if not remove_result.get("success"):
                 return {
                     "success": False,
@@ -1533,6 +1685,7 @@ class WarrantyService:
                 db_session,
                 candidate.get("team_id"),
                 candidate.get("email", ""),
+                enforce_enabled=True,
             )
             results.append(item_result)
             category = item_result.get("category")
@@ -1572,12 +1725,12 @@ class WarrantyService:
 
         定义为：仍处于 invited / joined 状态、``is_admin_invited`` 为 True 的
         TeamEmailMapping，且全部满足：
-        - ``mapping.created_at >= auto_kick_admin_invited_enabled_since``：仅扫
+        - 本轮邀请时间不早于 ``auto_kick_admin_invited_enabled_since``：仅扫
           开关启用之后新发出的邀请，开关启用前已存在的成员永远豁免；
-        - ``now >= mapping.created_at + auto_kick_admin_invited_period_days``。
+        - 本轮邀请时间加 ``auto_kick_admin_invited_period_days`` 后已到期。
         """
         try:
-            enabled = await settings_service.get_setting(
+            enabled = await self._get_fresh_setting(
                 db_session, "auto_kick_admin_invited_enabled", "false"
             )
             if str(enabled).strip().lower() not in ("1", "true", "yes", "on"):
@@ -1591,7 +1744,7 @@ class WarrantyService:
                     "error": None,
                 }
 
-            since_raw = await settings_service.get_setting(
+            since_raw = await self._get_fresh_setting(
                 db_session, "auto_kick_admin_invited_enabled_since", ""
             )
             enabled_since: Optional[datetime] = None
@@ -1612,24 +1765,28 @@ class WarrantyService:
                     "error": None,
                 }
 
-            period_raw = await settings_service.get_setting(
+            period_raw = await self._get_fresh_setting(
                 db_session, "auto_kick_admin_invited_period_days", "30"
             )
             period_days = self._normalize_admin_invited_period_days(period_raw)
             now = get_now()
             cutoff = now - timedelta(days=period_days)
 
-            # 1. 拿出所有"开启之后创建"且仍在活跃状态、且 is_admin_invited 的映射；
-            #    只取 created_at <= cutoff（已经过期）的，不过期的不参与扫描。
+            # 1. 以本轮邀请/入队的生命周期起点计时；旧数据才回退
+            #    created_at，避免 removed 后重邀仍按首次创建日期被误踢。
+            lifecycle_started_at = func.coalesce(
+                TeamEmailMapping.membership_started_at,
+                TeamEmailMapping.created_at,
+            )
             stmt = (
                 select(TeamEmailMapping, Team)
                 .join(Team, Team.id == TeamEmailMapping.team_id)
                 .where(
                     TeamEmailMapping.status.in_(("invited", "joined")),
                     TeamEmailMapping.is_admin_invited.is_(True),
-                    TeamEmailMapping.created_at.is_not(None),
-                    TeamEmailMapping.created_at >= enabled_since,
-                    TeamEmailMapping.created_at <= cutoff,
+                    lifecycle_started_at.is_not(None),
+                    lifecycle_started_at >= enabled_since,
+                    lifecycle_started_at <= cutoff,
                 )
                 .order_by(TeamEmailMapping.team_id.asc(), TeamEmailMapping.id.asc())
             )
@@ -1647,6 +1804,24 @@ class WarrantyService:
                     "error": None,
                 }
 
+            normalized_emails = sorted({
+                self.team_service._normalize_member_email(mapping.email)
+                for mapping, _ in rows
+                if self.team_service._normalize_member_email(mapping.email)
+            })
+            redeem_pairs: set = set()
+            if normalized_emails:
+                rec_result = await db_session.execute(
+                    select(RedemptionRecord.team_id, RedemptionRecord.email).where(
+                        func.lower(func.trim(RedemptionRecord.email)).in_(normalized_emails)
+                    )
+                )
+                redeem_pairs = {
+                    (int(team_id), self.team_service._normalize_member_email(record_email))
+                    for team_id, record_email in rec_result.all()
+                    if team_id and record_email
+                }
+
             candidates: List[Dict[str, Any]] = []
             for mapping, team in rows:
                 normalized = self.team_service._normalize_member_email(mapping.email)
@@ -1656,7 +1831,11 @@ class WarrantyService:
                 owner_email = self.team_service._normalize_member_email(team.email)
                 if owner_email and normalized == owner_email:
                     continue
-                expiry_at = mapping.created_at + timedelta(days=period_days)
+                # 后来通过兑换码获得合法资格的用户不再属于管理员邀请清退。
+                if (mapping.team_id, normalized) in redeem_pairs:
+                    continue
+                started_at = mapping.membership_started_at or mapping.created_at
+                expiry_at = started_at + timedelta(days=period_days)
                 candidates.append({
                     "mapping_id": mapping.id,
                     "team_id": mapping.team_id,
@@ -1664,6 +1843,7 @@ class WarrantyService:
                     "status": mapping.status,
                     "source": mapping.source,
                     "created_at": mapping.created_at.isoformat() if mapping.created_at else None,
+                    "membership_started_at": started_at.isoformat() if started_at else None,
                     "expiry_at": expiry_at.isoformat(),
                 })
 
@@ -1688,11 +1868,97 @@ class WarrantyService:
                 "error": f"扫描失败: {str(e)}",
             }
 
+    async def _check_admin_invited_cleanup_eligibility(
+        self,
+        db_session: AsyncSession,
+        team_id: int,
+        normalized_email: str,
+        *,
+        enforce_enabled: bool,
+    ) -> Optional[Dict[str, Any]]:
+        """按当前数据库状态复核后台邀请成员是否仍满足清退条件。"""
+        enabled = await self._get_fresh_setting(
+            db_session,
+            "auto_kick_admin_invited_enabled",
+            "false",
+        )
+        if enforce_enabled and str(enabled).strip().lower() not in ("1", "true", "yes", "on"):
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "automation_disabled"
+            )
+
+        since_raw = await self._get_fresh_setting(
+            db_session,
+            "auto_kick_admin_invited_enabled_since",
+            "",
+        )
+        try:
+            enabled_since = datetime.fromisoformat(str(since_raw).strip()) if since_raw else None
+        except ValueError:
+            enabled_since = None
+        period_raw = await self._get_fresh_setting(
+            db_session,
+            "auto_kick_admin_invited_period_days",
+            "30",
+        )
+        period_days = self._normalize_admin_invited_period_days(period_raw)
+
+        mapping = (await db_session.execute(
+            select(TeamEmailMapping)
+            .where(
+                TeamEmailMapping.team_id == team_id,
+                func.lower(func.trim(TeamEmailMapping.email)) == normalized_email,
+            )
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if not mapping or mapping.status not in ("invited", "joined"):
+            return self._cleanup_skip_result(team_id, normalized_email, "no_active_mapping")
+        if not mapping.is_admin_invited:
+            return self._cleanup_skip_result(team_id, normalized_email, "not_admin_invited")
+        if mapping.source == "admin_pending":
+            return self._cleanup_skip_result(team_id, normalized_email, "invite_pending")
+
+        lifecycle_started_at = mapping.membership_started_at or mapping.created_at
+        if not lifecycle_started_at:
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "missing_membership_started_at"
+            )
+        if enforce_enabled and (not enabled_since or lifecycle_started_at < enabled_since):
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "outside_enabled_window"
+            )
+        if get_now() < lifecycle_started_at + timedelta(days=period_days):
+            return self._cleanup_skip_result(team_id, normalized_email, "not_expired")
+
+        rec_count = (await db_session.execute(
+            select(func.count(RedemptionRecord.id)).where(
+                RedemptionRecord.team_id == team_id,
+                func.lower(func.trim(RedemptionRecord.email)) == normalized_email,
+            )
+        )).scalar() or 0
+        if rec_count > 0:
+            return self._cleanup_skip_result(
+                team_id, normalized_email, "has_redemption_record"
+            )
+
+        team = (await db_session.execute(
+            select(Team)
+            .where(Team.id == team_id)
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if team:
+            owner_email = self.team_service._normalize_member_email(team.email)
+            if owner_email and owner_email == normalized_email:
+                return self._cleanup_skip_result(team_id, normalized_email, "team_owner")
+        return None
+
     async def kick_admin_invited_expired_member(
         self,
         db_session: AsyncSession,
         team_id: int,
         email: str,
+        *,
+        enforce_enabled: bool = False,
     ) -> Dict[str, Any]:
         """对单个后台邀请过期成员执行踢人。
 
@@ -1712,49 +1978,31 @@ class WarrantyService:
                     "error": "team_id 或 email 不合法",
                 }
 
-            # 重读 mapping 防止并发：admin 可能刚刚删除 / 重新邀请。
-            stmt = select(TeamEmailMapping).where(
-                TeamEmailMapping.team_id == team_id,
-                TeamEmailMapping.email == normalized_email,
+            eligibility_result = await self._check_admin_invited_cleanup_eligibility(
+                db_session,
+                team_id,
+                normalized_email,
+                enforce_enabled=enforce_enabled,
             )
-            result = await db_session.execute(stmt)
-            mapping = result.scalar_one_or_none()
-            if not mapping or mapping.status not in ("invited", "joined"):
-                return {
-                    "success": True,
-                    "team_id": team_id,
-                    "email": normalized_email,
-                    "category": "skipped",
-                    "skip_reason": "no_active_mapping",
-                    "error": None,
-                }
-            if not mapping.is_admin_invited:
-                return {
-                    "success": True,
-                    "team_id": team_id,
-                    "email": normalized_email,
-                    "category": "skipped",
-                    "skip_reason": "not_admin_invited",
-                    "error": None,
-                }
+            if eligibility_result is not None:
+                return eligibility_result
 
-            # owner 邮箱二次兜底
-            team = await db_session.get(Team, team_id)
-            if team:
-                owner_email = self.team_service._normalize_member_email(team.email)
-                if owner_email and owner_email == normalized_email:
-                    return {
-                        "success": True,
-                        "team_id": team_id,
-                        "email": normalized_email,
-                        "category": "skipped",
-                        "skip_reason": "team_owner",
-                        "error": None,
-                    }
+            async def before_remove() -> Optional[Dict[str, Any]]:
+                return await self._check_admin_invited_cleanup_eligibility(
+                    db_session,
+                    team_id,
+                    normalized_email,
+                    enforce_enabled=enforce_enabled,
+                )
 
             remove_result = await self.team_service.remove_invite_or_member(
-                team_id, normalized_email, db_session
+                team_id,
+                normalized_email,
+                db_session,
+                before_remove=before_remove,
             )
+            if remove_result.get("category") == "skipped":
+                return remove_result
             if not remove_result.get("success"):
                 return {
                     "success": False,
@@ -1831,6 +2079,7 @@ class WarrantyService:
                 db_session,
                 candidate.get("team_id"),
                 candidate.get("email", ""),
+                enforce_enabled=True,
             )
             results.append(item_result)
             category = item_result.get("category")

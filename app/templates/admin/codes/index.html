@@ -952,8 +952,13 @@
     async function exportCodes() {
         try {
             const urlParams = new URLSearchParams(window.location.search);
-            const search = urlParams.get('search') || '';
-            const exportUrl = `/admin/codes/export${search ? '?search=' + encodeURIComponent(search) : ''}`;
+            const exportParams = new URLSearchParams();
+            const search = urlParams.get('search');
+            const statusFilter = urlParams.get('status_filter');
+            if (search) exportParams.set('search', search);
+            if (statusFilter) exportParams.set('status_filter', statusFilter);
+            const query = exportParams.toString();
+            const exportUrl = `/admin/codes/export${query ? '?' + query : ''}`;
 
             const response = await fetch(exportUrl);
 

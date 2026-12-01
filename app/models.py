@@ -36,6 +36,7 @@ class Team(Base):
     warranty_seat_enabled = Column(Boolean, default=False, comment="是否作为质保兑换码分流目标 Team")
     error_count = Column(Integer, default=0, comment="连续报错次数")
     last_sync = Column(DateTime, comment="最后同步时间")
+    members_observed_at = Column(DateTime, nullable=True, comment="最后按远端成员和预留占位合并人数的时间")
     created_at = Column(DateTime, default=get_now, comment="创建时间")
     pool_type = Column(String(20), default="normal", comment="池类型: normal/welfare")
 
@@ -87,6 +88,7 @@ class TeamEmailMapping(Base):
     )
     last_seen_at = Column(DateTime, default=get_now, comment="最后一次确认该状态的时间")
     missing_sync_count = Column(Integer, default=0, nullable=False, comment="连续同步缺失次数")
+    membership_started_at = Column(DateTime, nullable=True, comment="本轮入组或邀请开始时间，历史空值回退创建时间")
     created_at = Column(DateTime, default=get_now, comment="创建时间")
     updated_at = Column(DateTime, default=get_now, onupdate=get_now, comment="更新时间")
 
