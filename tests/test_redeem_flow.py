@@ -285,7 +285,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             service = WarrantyService()
 
-            async def stub_remove_invite_or_member(team_id, email, db_session):
+            async def stub_remove_invite_or_member(team_id, email, db_session, *, before_remove=None):
                 self.assertEqual(team_id, 202)
                 self.assertEqual(email, "member@example.com")
                 return {"success": True, "message": "成员已删除", "error": None}
@@ -351,7 +351,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             service = WarrantyService()
 
-            async def stub_remove(team_id, email, db_session):
+            async def stub_remove(team_id, email, db_session, *, before_remove=None):
                 self.assertEqual(team_id, 210)
                 self.assertEqual(email, "user@example.com")
                 return {"success": True, "message": "成员已删除", "error": None}
@@ -417,7 +417,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             service = WarrantyService()
 
-            async def stub_remove(team_id, email, db_session):
+            async def stub_remove(team_id, email, db_session, *, before_remove=None):
                 raise AssertionError("未到期的无质保码不应触发踢人")
 
             service.team_service.remove_invite_or_member = stub_remove
@@ -656,7 +656,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             service = WarrantyService()
 
-            async def stub_remove_invite_or_member(team_id, email, db_session):
+            async def stub_remove_invite_or_member(team_id, email, db_session, *, before_remove=None):
                 self.assertEqual(team_id, 410)
                 self.assertEqual(email, "cheater@example.com")
                 return {"success": True, "message": "成员已删除", "error": None}
@@ -717,7 +717,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             service = WarrantyService()
 
-            async def stub_remove(team_id, email, db_session):
+            async def stub_remove(team_id, email, db_session, *, before_remove=None):
                 return {"success": True, "message": "成员已删除", "error": None}
 
             service.team_service.remove_invite_or_member = stub_remove
@@ -1006,7 +1006,7 @@ class WarrantyAutoKickTests(unittest.IsolatedAsyncioTestCase):
             pending_id = pending.id
 
             service = WarrantyService()
-            async def _stub_remove(team_id, email, db_session):
+            async def _stub_remove(team_id, email, db_session, *, before_remove=None):
                 return {"success": True, "message": "ok", "error": None}
             service.team_service.remove_invite_or_member = _stub_remove
 
@@ -1401,7 +1401,11 @@ class UnauthorizedMemberAutoKickTests(unittest.IsolatedAsyncioTestCase):
 
             removed_calls = []
 
-            async def stub_remove(team_id, email, db_session):
+            async def stub_remove(team_id, email, db_session, *, before_remove=None):
+                if before_remove:
+                    guard_result = await before_remove()
+                    if guard_result is not None:
+                        return guard_result
                 removed_calls.append((team_id, email))
                 return {"success": True, "message": "ok", "error": None}
 
@@ -1634,7 +1638,11 @@ class AdminInvitedExpiredKickTests(unittest.IsolatedAsyncioTestCase):
 
             removed_calls = []
 
-            async def stub_remove(team_id, email, db_session):
+            async def stub_remove(team_id, email, db_session, *, before_remove=None):
+                if before_remove:
+                    guard_result = await before_remove()
+                    if guard_result is not None:
+                        return guard_result
                 removed_calls.append((team_id, email))
                 return {"success": True, "message": "ok", "error": None}
 

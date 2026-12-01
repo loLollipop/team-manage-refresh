@@ -37,8 +37,9 @@ APP_DIR = BASE_DIR / "app"
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 
-# 全局调度器
-scheduler = AsyncIOScheduler(timezone=settings.timezone)
+# 任务检查的是当前状态。迟到时合并补跑一次，避免短暂卡顿漏掉整个周期。
+SCHEDULER_JOB_DEFAULTS = {"misfire_grace_time": None, "coalesce": True, "max_instances": 1}
+scheduler = AsyncIOScheduler(timezone=settings.timezone, job_defaults=SCHEDULER_JOB_DEFAULTS)
 
 DEFAULT_TOKEN_REFRESH_INTERVAL_MINUTES = 30
 DEFAULT_TOKEN_REFRESH_WINDOW_HOURS = 2
@@ -57,6 +58,29 @@ DEFAULT_WARRANTY_AUTO_KICK_ENABLED = False
 DEFAULT_WARRANTY_AUTO_KICK_INTERVAL_HOURS = 12
 MIN_WARRANTY_AUTO_KICK_INTERVAL_HOURS = 1
 MAX_WARRANTY_AUTO_KICK_INTERVAL_HOURS = 24 * 7
+STOCK_CHECK_INTERVAL_MINUTES = 5
+
+
+async def scheduled_low_stock_check():
+    """周期检查覆盖重启、外部成员变化以及前次通知失败的场景。"""
+    from app.services.notification import notification_service
+
+    try:
+        await notification_service.check_and_notify_low_stock()
+    except Exception:
+        logger.exception("定时库存检查失败")
+
+
+def configure_low_stock_job():
+    scheduler.add_job(
+        scheduled_low_stock_check,
+        trigger=IntervalTrigger(minutes=STOCK_CHECK_INTERVAL_MINUTES),
+        id="low_stock_check",
+        replace_existing=True,
+        next_run_time=get_now(),
+    )
+    if not scheduler.running:
+        scheduler.start()
 
 
 def _safe_int(value, default):
@@ -281,8 +305,9 @@ async def scheduled_proactive_refresh():
             )
             stats = await team_service.proactive_refresh_tokens(session, refresh_window_hours=window_hours)
             logger.info(
-                "Token 预刷新任务完成: total=%s refreshed=%s skipped=%s failed=%s window=%sh",
-                stats["total"], stats["refreshed"], stats["skipped"], stats["failed"], window_hours
+                "Token 预刷新任务完成: total=%s refreshed=%s skipped=%s failed=%s recovered=%s recovery_failed=%s window=%sh",
+                stats["total"], stats["refreshed"], stats["skipped"], stats["failed"],
+                stats.get("recovered", 0), stats.get("recovery_failed", 0), window_hours
             )
     except Exception as e:
         logger.error(f"Token 预刷新任务执行失败: {e}")
@@ -505,6 +530,7 @@ async def lifespan(app: FastAPI):
         else:
             logger.info("自动清退任务已禁用")
 
+        configure_low_stock_job()
         logger.info("数据库初始化完成")
     except Exception as exc:
         # 数据库、迁移或任务初始化失败时不能继续对外提供服务，否则会导致

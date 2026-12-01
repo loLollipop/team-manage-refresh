@@ -46,10 +46,13 @@ class FakeHTTPXAsyncClient:
 
 class DummySessionContext:
     async def __aenter__(self):
-        return object()
+        return self
 
     async def __aexit__(self, exc_type, exc, tb):
         return False
+
+    async def rollback(self):
+        return None
 
 
 class AsyncDatabaseTestCase(unittest.IsolatedAsyncioTestCase):
@@ -172,6 +175,17 @@ class ChatGPTProxySupportTests(AsyncDatabaseTestCase):
 
 
 class NotificationProxySupportTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        # These tests isolate HTTP proxy wiring; persistence is covered with
+        # real temporary SQLite in test_stock_notification_automation.py.
+        self.state_patches = [
+            patch.object(NotificationService, "_read_state", new=AsyncMock(return_value={})),
+            patch.object(NotificationService, "_store_state", new=AsyncMock(return_value=True)),
+        ]
+        for state_patch in self.state_patches:
+            state_patch.start()
+            self.addCleanup(state_patch.stop)
+
     async def test_check_and_notify_low_stock_uses_socks5h_proxy(self):
         FakeHTTPXAsyncClient.instances.clear()
         service = NotificationService()

@@ -11,7 +11,7 @@ from sqlalchemy import select, update, delete, and_, or_, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.models import RedemptionCode, RedemptionRecord, RenewalRequest, Team, Setting
+from app.models import RedemptionCode, RedemptionRecord, RedemptionAttempt, RenewalRequest, Team, Setting, TeamEmailMapping
 from app.services.settings import (
     settings_service,
     WARRANTY_EXPIRATION_MODE_REFRESH_ON_REDEEM,
@@ -138,6 +138,8 @@ class RedemptionService:
         db_session: AsyncSession
     ) -> bool:
         """判断是否允许清理失效兑换码的历史记录并彻底删除。"""
+        if redemption_code.reusable_by_seat:
+            return False
         self._sync_code_status_fields(redemption_code)
         if redemption_code.status != "expired":
             if redemption_code.has_warranty or redemption_code.expires_at or not redemption_code.used_at:
@@ -199,6 +201,8 @@ class RedemptionService:
             candidates: List[Dict[str, Any]] = []
 
             for code in codes:
+                if code.reusable_by_seat:
+                    continue
                 record_count_result = await db_session.execute(
                     select(func.count(RedemptionRecord.id)).where(RedemptionRecord.code == code.code)
                 )
@@ -294,6 +298,20 @@ class RedemptionService:
                 "deleted_records": 0,
                 "error": "请选择需要删除的兑换码",
             }
+
+        # 先取得数据库写锁，再检查占位；与兑换预留事务使用相同的锁定顺序。
+        await db_session.execute(update(RedemptionCode).where(
+            RedemptionCode.code.in_(normalized_codes)
+        ).values(status=RedemptionCode.status))
+        blocked = await db_session.scalar(select(RedemptionAttempt.id).where(
+            RedemptionAttempt.code.in_(normalized_codes)
+        ).limit(1))
+        shared = await db_session.scalar(select(RedemptionCode.id).where(
+            RedemptionCode.code.in_(normalized_codes), RedemptionCode.reusable_by_seat.is_(True)
+        ).limit(1))
+        if blocked or shared:
+            await db_session.rollback()
+            return {"success": False, "error": "兑换码存在待核对邀请或为共享码，不能销毁"}
 
         record_count_result = await db_session.execute(
             select(func.count(RedemptionRecord.id)).where(RedemptionRecord.code.in_(normalized_codes))
@@ -589,6 +607,10 @@ class RedemptionService:
         result = await db_session.execute(stmt)
         remaining_records = result.scalars().all()
 
+        if redemption_code.reusable_by_seat:
+            self._clear_code_usage_state(redemption_code)
+            return len(remaining_records)
+
         if not remaining_records:
             self._clear_code_usage_state(redemption_code)
             return 0
@@ -641,6 +663,8 @@ class RedemptionService:
         """
         try:
             # 1. 生成或使用自定义兑换码
+            if code and len(code) > 128:
+                return {"success": False, "code": None, "message": None, "error": "兑换码不能超过 128 个字符"}
             if not code:
                 # 生成随机码,确保唯一性
                 max_attempts = 10
@@ -1149,8 +1173,12 @@ class RedemptionService:
             codes = result.scalars().all()
 
             record_counts: Dict[str, int] = {}
+            pending_codes = set()
             if codes:
                 code_values = [code.code for code in codes]
+                pending_codes = set(await db_session.scalars(select(RedemptionAttempt.code).where(
+                    RedemptionAttempt.code.in_(code_values)
+                )))
                 record_count_result = await db_session.execute(
                     select(RedemptionRecord.code, func.count(RedemptionRecord.id))
                     .where(RedemptionRecord.code.in_(code_values))
@@ -1177,7 +1205,7 @@ class RedemptionService:
                     "warranty_days": code.warranty_days,
                     "extension_days": int(getattr(code, "extension_days", 0) or 0),
                     "warranty_expires_at": code.warranty_expires_at.isoformat() if code.warranty_expires_at else None,
-                    "can_delete": record_counts.get(code.code, 0) == 0
+                    "can_delete": record_counts.get(code.code, 0) == 0 and code.code not in pending_codes
                 })
 
             logger.info(f"获取所有兑换码成功: 第 {page} 页, 共 {len(code_list)} 个 / 总数 {total}")
@@ -1401,6 +1429,12 @@ class RedemptionService:
         """
         try:
             # 查询兑换码
+            await db_session.execute(update(RedemptionCode).where(
+                RedemptionCode.code == code
+            ).values(status=RedemptionCode.status))
+            if await db_session.scalar(select(RedemptionAttempt.id).where(RedemptionAttempt.code == code).limit(1)):
+                await db_session.rollback()
+                return {"success": False, "message": None, "error": "兑换码存在待核对邀请，不能删除"}
             stmt = select(RedemptionCode).where(RedemptionCode.code == code)
             result = await db_session.execute(stmt)
             redemption_code = result.scalar_one_or_none()
@@ -1564,6 +1598,71 @@ class RedemptionService:
     async def withdraw_record(
         self,
         record_id: int,
+        db_session: AsyncSession,
+    ) -> Dict[str, Any]:
+        from app.services.redeem_flow import _code_lock_manager, _team_lock_manager
+        row = (await db_session.execute(select(RedemptionRecord.code, RedemptionRecord.team_id).where(
+            RedemptionRecord.id == record_id
+        ))).first()
+        if row is None:
+            return {"success": False, "error": f"记录 ID {record_id} 不存在"}
+        code, team_id = row
+        await db_session.rollback()
+        async with _code_lock_manager.acquire(code):
+            async with _team_lock_manager.acquire(team_id):
+                return await self._withdraw_record_locked(record_id, db_session)
+
+    async def has_other_membership(
+        self, db_session: AsyncSession, *, code: str, team_id: int, email: str,
+        excluding_record_id: Optional[int] = None,
+    ) -> bool:
+        """清理旧权益前，检查该邮箱在同一 Team 中仍需保留的其他资格。"""
+        from app.services.warranty import warranty_service
+        normalized = email.strip().lower()
+        if await db_session.scalar(select(RedemptionAttempt.id).where(
+            RedemptionAttempt.team_id == team_id,
+            func.lower(func.trim(RedemptionAttempt.email)) == normalized,
+        ).limit(1)):
+            return True
+        mapping = (await db_session.execute(select(TeamEmailMapping).where(
+            TeamEmailMapping.team_id == team_id,
+            func.lower(func.trim(TeamEmailMapping.email)) == normalized,
+        ).execution_options(populate_existing=True))).scalar_one_or_none()
+        if mapping and mapping.status in {"invited", "joined"} and mapping.source == "admin_pending":
+            return True
+        conditions = [
+            RedemptionRecord.team_id == team_id,
+            func.lower(func.trim(RedemptionRecord.email)) == normalized,
+        ]
+        if excluding_record_id is None:
+            conditions.append(RedemptionRecord.code != code)
+        else:
+            conditions.append(RedemptionRecord.id != excluding_record_id)
+        rows = (await db_session.execute(select(RedemptionRecord, RedemptionCode).join(
+            RedemptionCode, RedemptionRecord.code == RedemptionCode.code
+        ).where(*conditions).execution_options(populate_existing=True))).all()
+        for record, other_code in rows:
+            if other_code.reusable_by_seat:
+                return True
+            if other_code.used_team_id != team_id:
+                continue
+            expiry = await warranty_service._resolve_auto_kick_expiry_date(
+                db_session, other_code, reference_record=record,
+            )
+            if expiry and expiry >= get_now():
+                return True
+        if mapping and mapping.status in {"invited", "joined"} and mapping.source == "admin_add":
+            last_use = await db_session.scalar(select(func.max(RedemptionRecord.redeemed_at)).where(
+                RedemptionRecord.code == code, RedemptionRecord.team_id == team_id,
+                func.lower(func.trim(RedemptionRecord.email)) == normalized,
+            ))
+            if last_use and mapping.membership_started_at and mapping.membership_started_at > last_use:
+                return True
+        return False
+
+    async def _withdraw_record_locked(
+        self,
+        record_id: int,
         db_session: AsyncSession
     ) -> Dict[str, Any]:
         """
@@ -1591,11 +1690,23 @@ class RedemptionService:
 
             # 2. 调用 TeamService 移除成员/邀请
             logger.info(f"正在从 Team {record.team_id} 中移除成员 {record.email}")
-            team_result = await team_service.remove_invite_or_member(
-                record.team_id,
-                record.email,
-                db_session
-            )
+            record_code, record_email, record_team_id = record.code, record.email, record.team_id
+            async def before_remove():
+                if await self.has_other_membership(
+                    db_session, code=record_code, team_id=record_team_id,
+                    email=record_email, excluding_record_id=record_id,
+                ):
+                    return {"success": True, "skipped": True, "message": "保留该邮箱的其他有效成员资格"}
+                return None
+
+            team_result = await before_remove()
+            if team_result is None:
+                team_result = await team_service.remove_invite_or_member(
+                    record.team_id,
+                    record.email,
+                    db_session,
+                    before_remove=before_remove,
+                )
 
             if not team_result["success"]:
                 # 即使 Team 移除失败，如果是因为成员已经不在了，我们也继续处理数据库
@@ -1617,7 +1728,18 @@ class RedemptionService:
 
             # 4. 删除使用记录
             await db_session.delete(record)
+            welfare_used_value = None
+            if code and code.reusable_by_seat:
+                # 旧共享码撤回不能改动已轮换的新码额度；计数与记录同事务更新。
+                current_code = await db_session.scalar(select(Setting.value).where(Setting.key == "welfare_common_code"))
+                if (current_code or "").strip() == code.code:
+                    used = await db_session.scalar(select(Setting).where(Setting.key == "welfare_common_code_used_count"))
+                    if used is not None:
+                        used.value = str(max(self._safe_int(used.value) - 1, 0))
+                        welfare_used_value = used.value
             await db_session.commit()
+            if welfare_used_value is not None:
+                settings_service._cache["welfare_common_code_used_count"] = welfare_used_value
 
             logger.info(f"撤回记录成功: {record_id}, 邮箱: {record.email}, 兑换码: {record.code}")
 
